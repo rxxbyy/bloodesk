@@ -478,6 +478,9 @@ static pid_t front_pid(void) {
 int32_t bloodesk_front(void) {
     @autoreleasepool {
         pid_t p = front_pid();
+        // A test must never move on to whatever app the person switches to.
+        const char *only = getenv("BLOODESK_WIDGET_ONLY");
+        if (only && ![[NSRunningApplication runningApplicationWithProcessIdentifier:p].bundleIdentifier isEqual:@(only)]) return -1;
         return p > 0 ? p : -1;
     }
 }

@@ -34,6 +34,8 @@ test "keys and shortcuts" {
     assert bloodesk.keys.parse("Cmd+Shift+Z") == .Some(bloodesk.keys.Chord { code: 6, flags: 0x120000 })
     assert bloodesk.keys.parse("return") == .Some(bloodesk.keys.Chord { code: 36, flags: 0 })
     assert bloodesk.keys.parse("hyper+a") is .None
+    assert bloodesk.keys.parse("delete") is .Some(_)
+    assert bloodesk.gate.key("delete", false) == bloodesk.gate.Verdict.Confirm
     assert bloodesk.gate.key("cmd+a", false) == bloodesk.gate.Verdict.Allow
     assert bloodesk.gate.key("cmd+q", false) == bloodesk.gate.Verdict.Confirm
     assert bloodesk.gate.click("trash can icon") == bloodesk.gate.Verdict.Confirm

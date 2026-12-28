@@ -420,9 +420,11 @@ static NSString *decorated(Note *n) {
     NSInteger _run;
     NSTextField *_field;
     BOOL _stopping, _ended;
+    BOOL _session;  // listening until the person turns it off
+    BOOL _resting;  // the last request is done and its conversation waits for more
     BOOL _hands;    // the microphone is on for the length of a request
     BOOL _held;     // the request is waiting for the end of what is being said
-    CFTimeInterval _beganAt, _askedAt;
+    CFTimeInterval _beganAt, _askedAt, _stirredAt;
     int _failures;
     BOOL _changing; // the person is saying a change to the request under way
     NSRunningApplication *_target; // the last app in use that is not Bloodesk
@@ -472,6 +474,17 @@ static OSStatus on_hotkey(EventHandlerCallRef h, EventRef e, void *me) {
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(activated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     [self yieldFocus];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ [self trace:@"launch"]; });
+
+    // Nobody is there to talk to it while the Mac is locked.
+    NSDistributedNotificationCenter *lock = NSDistributedNotificationCenter.defaultCenter;
+    [lock addObserver:self selector:@selector(locked) name:@"com.apple.screenIsLocked" object:nil];
+    [lock addObserver:self selector:@selector(unlocked) name:@"com.apple.screenIsUnlocked" object:nil];
+    // Plugging in headphones stops the microphone.
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:nil queue:nil usingBlock:^(NSNotification *c) {
+        (void)c;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ [me microphoneChanged]; });
+    }];
+    if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SESSION"]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [me toggle]; });
 
     EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
     InstallApplicationEventHandler(on_hotkey, 1, &spec, (__bridge void *)self, NULL);
@@ -592,9 +605,13 @@ static BOOL usable(NSRunningApplication *a) {
 
 - (void)tick {
     CFTimeInterval now = CACurrentMediaTime();
+    // Listening can go on for hours, so silence is not drawn: the drop comes to
+    // rest a second after the last sound and wakes with the next.
+    if (_view.voice > 0.1 || _view.mood != MoodListening || _view.growing) _stirredAt = now;
+    if (_hands && _view.mood == MoodListening && !_heard.length && now - _stirredAt > 1) { _last = now; return; }
     [_view step:now - _last];
     _last = now;
-    if (_view.mood == MoodListening) {
+    if (_view.mood == MoodListening && !_hands) {
         if (_heard.length ? now - _heardAt > 1.3 : now - _quietAt > 8) [self finishListening];
         return;
     }
@@ -625,12 +642,12 @@ static BOOL usable(NSRunningApplication *a) {
         // Not while the person is still reading with the pointer on it.
         if (NSPointInRect(NSEvent.mouseLocation, self->_panel.frame)) { [self clearAfter:1.5]; return; }
         [self clearNotes];
-        [self setMood:MoodIdle];
+        [self setMood:self->_session && self->_hands ? MoodListening : MoodIdle];
     });
 }
 
 - (void)endWith:(NSString *)kind text:(NSString *)text {
-    if (_hands) [self closeMicrophone];
+    if (_hands && !_session) [self closeMicrophone];
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "end | %s: %s\n", kind.UTF8String, text.UTF8String);
     if (_changing) { // the change came to nothing, so the paused request stops too
         _changing = NO;
@@ -640,13 +657,47 @@ static BOOL usable(NSRunningApplication *a) {
     [self say:kind text:text];
     [self setMood:[kind isEqual:@"done"] ? MoodDone : MoodFailed];
     [self clearAfter:5 + MIN(4, text.length / 70.0) + text.length * 0.07];
+    if (_session && !_engine) [self openHands];
 }
 
+- (BOOL)busy { return _task && !_resting; }
+
 - (void)toggle {
-    if (_view.mood == MoodListening) { [self finishListening]; return; }
+    if (_view.mood == MoodListening && !_hands) { [self finishListening]; return; }
     if (_changing) { [self stop]; return; }
-    if (_task) [self pause];
+    if (self.busy) [self pause];
+    else if (_session) { [self endSession]; return; }
+    else _session = Widget.handsFree;
     [self listen];
+}
+
+// Ends only the listening: work under way goes on.
+- (void)endSession {
+    _session = NO;
+    [self closeMicrophone];
+    if (self.busy) return;
+    [_task terminate];
+    [self clearNotes];
+    [self say:@"why" text:@"Stopped listening"];
+    [self setMood:MoodIdle];
+    [self clearAfter:2.5];
+}
+
+static NSString *plain(NSString *s) {
+    s = [s.lowercaseString stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:nil];
+    return [[s componentsSeparatedByCharactersInSet:NSCharacterSet.letterCharacterSet.invertedSet] componentsJoinedByString:@" "];
+}
+
+static BOOL ends_listening(NSString *s) {
+    NSString *p = [plain(s) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    return [@[ @"stop listening", @"bloodesk stop listening", @"deja de escuchar", @"deja de escucharme", @"para de escuchar", @"ya no escuches" ] containsObject:p];
+}
+
+// Said to nobody in particular, with nothing under way to answer.
+static BOOL filler(NSString *s) {
+    NSArray *idle = @[ @"", @"ok", @"okay", @"yes", @"no", @"thanks", @"thank", @"you", @"stop", @"si", @"gracias", @"para", @"ya", @"vale", @"eh", @"mm", @"mmm", @"hmm", @"uh", @"um" ];
+    for (NSString *w in [plain(s) componentsSeparatedByString:@" "]) if (![idle containsObject:w]) return NO;
+    return YES;
 }
 
 // Holds the request under way until the person has said what to change.
@@ -671,8 +722,21 @@ static BOOL usable(NSRunningApplication *a) {
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus s) {
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL mic) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (s == SFSpeechRecognizerAuthorizationStatusAuthorized && mic) [self openMicrophone];
-                else [self endWith:@"error" text:@"Allow Microphone and Speech Recognition for Bloodesk in System Settings, or right-click to type."];
+                if (s == SFSpeechRecognizerAuthorizationStatusAuthorized && mic) {
+                    if (!self->_session || self->_changing) { [self openMicrophone]; return; }
+                    self->_run++;
+                    [self clearNotes];
+                    [self openMicrophone:YES];
+                    if (!self->_hands) {
+                        self->_session = NO;
+                        [self endWith:@"error" text:[NSString stringWithFormat:@"Listening could not start in %@. Check the microphone and that Dictation is on for it.", self.language]];
+                        return;
+                    }
+                    [self say:@"heard" text:@"Listening…"];
+                    [self setMood:MoodListening];
+                    [self rehearse:@"listen"];
+                }
+                else { self->_session = NO; [self endWith:@"error" text:@"Allow Microphone and Speech Recognition for Bloodesk in System Settings, or right-click to type."]; }
             });
         }];
     }];
@@ -791,12 +855,19 @@ static NSString *speech_problem(NSError *e) {
 - (void)passOn {
     NSString *text = [[_heard componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
     BOOL early = _view.mood == MoodAsking && _beganAt < _askedAt + 0.3;
+    if (ends_listening(text)) { [self endSession]; return; }
     [self listenAfresh];
+    if (_session && !_task) {
+        if (filler(text)) [self clearAfter:0.5];
+        else [self start:text];
+        return;
+    }
+    _resting = NO;
     _held = NO;
     if (!early) [self say:@"heard" text:text]; // else it would push the question's buttons away
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", early ? "early" : "passed on", text.UTF8String);
     [self tell:[early ? @"early " : @"heard " stringByAppendingString:text]];
-    if (_view.mood == MoodIdle) [self setMood:MoodThinking];
+    if (_view.mood == MoodIdle || _view.mood == MoodDone || _view.mood == MoodListening) [self setMood:MoodThinking];
 }
 
 + (BOOL)handsFree { return ![NSUserDefaults.standardUserDefaults boolForKey:@"clickToTalk"]; }
@@ -804,8 +875,9 @@ static NSString *speech_problem(NSError *e) {
 - (void)switchHandsFree {
     BOOL on = Widget.handsFree;
     [NSUserDefaults.standardUserDefaults setBool:on forKey:@"clickToTalk"];
-    if (on && _hands) [self closeMicrophone];
-    else if (!on && _task && !_changing) [self openHands];
+    if (on && _session) [self endSession];
+    else if (on && _hands) [self closeMicrophone];
+    else if (!on && self.busy && !_changing) [self openHands];
 }
 
 // Only with permissions already given: a request is no time for a new prompt.
@@ -827,6 +899,11 @@ static NSString *speech_problem(NSError *e) {
     _heardAt = CACurrentMediaTime();
     _failures = 0;
     if (!_hands) { [self say:@"heard" text:text]; return; }
+    if (!self.busy) { // show it growing, as nothing else is being shown
+        _run++;
+        if (![_view.notes.lastObject.kind isEqual:@"heard"]) [self clearNotes];
+        [self say:@"heard" text:text];
+    }
     // Hold the next step until it is clear what was said. A question waits anyway.
     if (!_held && _view.mood != MoodAsking) {
         _held = YES;
@@ -839,7 +916,14 @@ static NSString *speech_problem(NSError *e) {
     if (req != self.request || _heard.length) return;
     NSString *why = speech_problem(e);
     if (_hands) { // silence ends a recognition now and then; just start the next
-        if (++_failures > (why ? 3 : 60)) { [self closeMicrophone]; return; }
+        if (!why && CACurrentMediaTime() - _quietAt > 2) _failures = 0;
+        if (++_failures > (why ? 3 : 60)) {
+            BOOL was = _session;
+            _session = NO;
+            [self closeMicrophone];
+            if (was && !self.busy) [self endWith:@"error" text:why ?: @"Listening stopped by itself. Click to start again."];
+            return;
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{
             if (self->_hands && req == self.request && !self->_heard.length) [self listenAfresh];
         });
@@ -848,6 +932,20 @@ static NSString *speech_problem(NSError *e) {
     if (!why) return;
     [self closeMicrophone];
     [self endWith:@"error" text:why];
+}
+
+- (void)locked {
+    if (_session && _hands) [self closeMicrophone];
+}
+
+- (void)unlocked {
+    if (_session && !_engine && !_changing) [self openHands];
+}
+
+- (void)microphoneChanged {
+    if (!_hands || _engine.running) return;
+    [self closeMicrophone];
+    [self openHands];
 }
 
 - (void)closeMicrophone {
@@ -886,6 +984,15 @@ static NSString *speech_problem(NSError *e) {
         [self openHands];
         return;
     }
+    if (_task && _resting) { // the same conversation goes on
+        _resting = NO;
+        _run++;
+        [self clearNotes];
+        [self say:@"heard" text:text];
+        [self tell:[@"go " stringByAppendingString:[[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "]]];
+        [self setMood:MoodThinking];
+        return;
+    }
     if (_task) return;
     [self stopPointing];
     NSRunningApplication *front = self.target;
@@ -916,7 +1023,7 @@ static NSString *speech_problem(NSError *e) {
     if (_NSGetExecutablePath(path, &cap) != 0) return;
     NSTask *t = [NSTask new];
     t.executableURL = [NSURL fileURLWithPath:@(path)];
-    t.arguments = @[ @"--events", @"--pid", @(front.processIdentifier).stringValue, @"do", text ];
+    t.arguments = @[ _session ? @"--stay" : @"--events", @"--pid", @(front.processIdentifier).stringValue, @"do", text ];
     // Apps opened from Finder get a bare PATH, which would hide `claude`.
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     env[@"PATH"] = [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:%@/.local/bin:%@", NSHomeDirectory(), env[@"PATH"] ?: @"/usr/bin:/bin"];
@@ -927,7 +1034,7 @@ static NSString *speech_problem(NSError *e) {
     t.standardError = NSFileHandle.fileHandleWithNullDevice;
     _answers = in.fileHandleForWriting;
     _line = [NSMutableData data];
-    _stopping = _ended = NO;
+    _stopping = _ended = _resting = NO;
     __weak Widget *me = self;
     out.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
         NSData *d = h.availableData;
@@ -964,6 +1071,7 @@ static NSString *speech_problem(NSError *e) {
         if (p.count != 2 || ![p[0] isEqual:when] || [used containsObject:part]) continue;
         [used addObject:part];
         AVAudioFile *f = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:p[1]] error:nil];
+        if (!f) { fprintf(stderr, "no such recording: %s\n", [p[1] UTF8String]); return; }
         __weak Widget *me = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             usleep(600000);
@@ -1035,6 +1143,18 @@ static NSString *speech_problem(NSError *e) {
         if ([kind isEqual:@"done"] || [kind isEqual:@"error"]) _ended = YES;
         return;
     }
+    if ([kind isEqual:@"rest"]) {
+        if (!_session) { _ended = YES; [_task terminate]; }
+        // Something said meanwhile is already on its way to the next request.
+        else _resting = !_held;
+        [self endWith:@"done" text:text];
+        NSInteger ring = _pointed;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (ring == self->_pointed) [self stopPointing]; });
+        [self rehearse:@"rest"];
+        return;
+    }
+    if (_resting && [kind isEqual:@"done"]) { _ended = YES; return; } // it waited long enough
+    _resting = NO;
     if ([kind isEqual:@"paused"]) {
         [self say:@"why" text:text];
         [self setMood:MoodIdle];
@@ -1067,6 +1187,9 @@ static NSString *speech_problem(NSError *e) {
     if (t != _task) return;
     _task = nil;
     _answers = nil;
+    BOOL rested = _resting;
+    _resting = NO;
+    if (rested) return;
     static BOOL again;
     NSString *next = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_NEXT"]; // for testing: a second request
     if (next && !again) {
@@ -1106,8 +1229,8 @@ static NSString *speech_problem(NSError *e) {
 #pragma mark Typing and menu
 
 - (void)showField {
-    if (_engine) return;
-    if (_task && !_changing) [self pause];
+    if (_engine && !_hands) return;
+    if (self.busy && !_changing) [self pause];
     [self clearNotes];
     _run++;
     [self hideField];
@@ -1169,16 +1292,17 @@ static NSString *speech_problem(NSError *e) {
     NSMenu *m = [NSMenu new];
     m.autoenablesItems = NO;
     NSMenuItem *i;
-    if (_task) {
+    if (self.busy) {
         i = [m addItemWithTitle:@"Stop" action:@selector(stop) keyEquivalent:@""];
         i.target = self;
     }
-    i = [m addItemWithTitle:_task ? @"Say a Change" : @"Listen" action:@selector(toggle) keyEquivalent:@""];
+    i = [m addItemWithTitle:self.busy ? @"Say a Change" : _session ? @"Stop Listening" : @"Listen" action:@selector(toggle) keyEquivalent:@""];
     i.target = self;
     i.enabled = !_changing;
-    i = [m addItemWithTitle:_task ? @"Type a Change…" : @"Type a Request…" action:@selector(showField) keyEquivalent:@""];
+    if (self.busy && _session) [m addItemWithTitle:@"Stop Listening" action:@selector(endSession) keyEquivalent:@""].target = self;
+    i = [m addItemWithTitle:self.busy ? @"Type a Change…" : @"Type a Request…" action:@selector(showField) keyEquivalent:@""];
     i.target = self;
-    i.enabled = !_changing && !_engine;
+    i.enabled = !_changing && (!_engine || _hands);
     NSMenu *lang = [NSMenu new];
     NSString *now = [NSUserDefaults.standardUserDefaults stringForKey:@"language"];
     for (NSArray *l in @[ @[ @"Same as Mac" ], @[ @"English", @"en" ], @[ @"Español", @"es" ] ]) {
@@ -1187,7 +1311,7 @@ static NSString *speech_problem(NSError *e) {
         li.representedObject = l.count > 1 ? l[1] : nil;
         li.state = (l.count > 1 ? [now hasPrefix:l[1]] : now == nil) ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    i = [m addItemWithTitle:@"Listen While Working" action:@selector(switchHandsFree) keyEquivalent:@""];
+    i = [m addItemWithTitle:@"Keep Listening" action:@selector(switchHandsFree) keyEquivalent:@""];
     i.target = self;
     i.state = Widget.handsFree ? NSControlStateValueOn : NSControlStateValueOff;
     [m addItemWithTitle:@"Listen In" action:nil keyEquivalent:@""].submenu = lang;

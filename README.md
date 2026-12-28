@@ -97,8 +97,13 @@ A blood drop floats over every app, full-screen ones included. Click it, or pres
 Control+Option+Space, and say what you want done in the app you are using. It
 starts when you pause.
 
-While it works the microphone stays open, so you need no hands: a white dot in the
-drop shows it. It closes when the request ends.
+It then **keeps listening** until you turn it off: click the drop when nothing is
+under way, choose Stop Listening in the menu, or say "stop listening" or "deja de
+escuchar". A white dot in the drop shows the microphone is open. What you say next
+continues the same conversation, so "no, I meant the other one" works after an
+answer too. The conversation is let go after ten quiet minutes; the listening is not.
+It pauses while the Mac is locked. To have it listen for one request at a time
+instead, turn off Keep Listening in the menu.
 
 - **Answer a question** by saying "yes" or "no", "sí" or "no". Only a short, clear yes
   that begins after the question appears counts.
@@ -108,7 +113,7 @@ drop shows it. It closes when the request ends.
 
 Using the mouse or keyboard pauses it; if you say nothing for 15 seconds, it stops.
 You can also click the drop or press the shortcut to say a change, and click again
-to stop. Turn the open microphone off with Listen While Working in the menu.
+to stop.
 
 **Ask where something is**, such as "where do I change the text size?" or "show me how
 to export this". Bloodesk puts a ring around it and says what to do, without
@@ -129,10 +134,11 @@ for you to do each one, then points at the next. Tell it to do it for you at any
 - Drag it anywhere. Right-click to type instead, change the listening language or quit.
 
 Speech is recognised on your Mac and is not recorded; the resulting text goes to
-Claude if the request needs planning. That includes anything said near the Mac while
-the microphone is open during a request. What the Mac itself is playing is filtered
+Claude if the request needs planning. **That includes anything said near the Mac for
+as long as it is listening**, and each thing heard uses some of your plan. Screen
+recording still runs only while a request is being worked on. What the Mac itself is playing is filtered
 out, and Claude is told to ignore talk that is not meant for it, but another person
-in the room can still answer or change a request. Bloodesk.app needs its own Accessibility,
+in the room can still answer, change or start a request. Stop the listening before calls and private talk. Bloodesk.app needs its own Accessibility,
 Microphone, Speech Recognition and (optionally) Screen Recording permissions. Rebuilding it resets them unless
 it is signed with a lasting identity, such as a self-signed code signing
 certificate in your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file
