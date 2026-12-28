@@ -6,8 +6,8 @@ Package {
     ffi: Ffi {
         symbols: ["bloodesk_*"]
         macos: Link {
-            c_sources: ["native/bloodesk_native.m", "native/bloodesk_widget.m", "native/bloodesk_eyes.m"]
-            c_flags: ["-fobjc-arc"]
+            c_sources: ["native/bloodesk_native.m", "native/bloodesk_widget.m", "native/bloodesk_eyes.m", "native/bloodesk_liquid.m", "native/bloodesk_splash.m"]
+            c_flags: ["-fobjc-arc", "-O2"]
             frameworks: ["AppKit", "ApplicationServices", "Carbon", "Speech", "AVFoundation", "QuartzCore", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "ImageIO"]
         }
     }

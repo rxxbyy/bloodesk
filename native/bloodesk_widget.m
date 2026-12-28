@@ -11,11 +11,13 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Speech/Speech.h>
 #include <mach-o/dyld.h>
+#import "bloodesk_liquid.h"
+#import "bloodesk_splash.h"
 
 typedef NS_ENUM(NSInteger, Mood) { MoodIdle, MoodListening, MoodThinking, MoodActing, MoodAsking, MoodDone, MoodFailed };
 
 static const CGFloat DROP_W = 50, DROP_H = 68, PAD = 22, GAP = 12;
-static const CGFloat LABEL_MAX = 480, FIELD_W = 250;
+static const CGFloat LABEL_MAX = 480, FIELD_W = 270;
 
 static NSColor *rgb(int hex, CGFloat a) {
     return [NSColor colorWithSRGBRed:((hex >> 16) & 255) / 255.0 green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:a];
@@ -48,6 +50,8 @@ static NSColor *rgb(int hex, CGFloat a) {
 @property(copy) void (^onAnswer)(BOOL yes);
 @property(copy) NSMenu * (^onMenu)(void);
 - (NSRect)dropRect;
+- (NSRect)fieldRect;
+- (BOOL)settled;
 - (void)note:(NSString *)kind text:(NSString *)text;
 - (void)step:(double)dt;
 - (NSSize)fittingPanel;
@@ -62,6 +66,7 @@ static BOOL types(NSString *kind) {
 @implementation DropView {
     NSPoint _grab, _origin;
     BOOL _pressed, _dragged;
+    CGFloat _stir, _tint;   // how lively the drop is, and how much its rim is coloured
 }
 
 - (instancetype)initWithFrame:(NSRect)f {
@@ -103,7 +108,7 @@ static BOOL types(NSString *kind) {
 
 - (void)step:(double)dt {
     _phase += dt;
-    CGFloat want = _mood == MoodListening ? 0.34 + 0.6 * _voice : _mood == MoodFailed ? 0.16 : _mood == MoodThinking ? 0.72 : 1;
+    CGFloat want = _mood == MoodListening ? 0.34 + 0.6 * _voice : _mood == MoodFailed ? 0.16 : 1;
     for (Note *n in _notes) {
         [self wrap:n];
         double all = n.lines.length;
@@ -114,82 +119,52 @@ static BOOL types(NSString *kind) {
         if (fabs(h - n.height) < 0.5) n.height = h;
     }
     _level += (want - _level) * MIN(1, dt * (_mood == MoodListening ? 14 : 5));
+    _stir += (self.stirred - _stir) * MIN(1, dt * 5);
+    _tint += (self.tinted - _tint) * MIN(1, dt * 8);
     self.needsDisplay = YES;
 }
 
-static NSBezierPath *drop_path(NSRect r) {
-    CGFloat w = r.size.width, h = r.size.height, rad = w / 2, cx = NSMidX(r), y = NSMinY(r);
-    NSBezierPath *p = [NSBezierPath bezierPath];
-    [p moveToPoint:NSMakePoint(cx, y + h)];
-    [p curveToPoint:NSMakePoint(cx + rad, y + rad) controlPoint1:NSMakePoint(cx + 0.09 * w, y + 0.80 * h) controlPoint2:NSMakePoint(cx + rad, y + rad + 0.55 * rad)];
-    [p appendBezierPathWithArcWithCenter:NSMakePoint(cx, y + rad) radius:rad startAngle:0 endAngle:180 clockwise:YES];
-    [p curveToPoint:NSMakePoint(cx, y + h) controlPoint1:NSMakePoint(cx - rad, y + rad + 0.55 * rad) controlPoint2:NSMakePoint(cx - 0.09 * w, y + 0.80 * h)];
-    [p closePath];
-    return p;
+- (CGFloat)stirred { return _mood == MoodThinking || _mood == MoodActing ? 1 : 0; }
+- (CGFloat)tinted { return _mood == MoodAsking ? 1 : _mood == MoodListening ? 0.55 : 0; }
+
+// Nothing about the drop itself is still changing.
+- (BOOL)settled {
+    return fabs(_level - (_mood == MoodFailed ? 0.16 : 1)) < 0.005 && fabs(_stir - self.stirred) < 0.01 && fabs(_tint - self.tinted) < 0.01;
 }
 
+// Liquid blood. While it works, beads pull away from the drop and fall back in.
 - (void)drawDrop {
-    NSRect r = self.dropRect;
-    double t = _still ? 0 : _phase;
-    if (_mood == MoodThinking || _mood == MoodActing) r = NSOffsetRect(r, 0, 1.6 * sin(t * 2.6));
-    if (_pressed && !_dragged) r = NSInsetRect(r, 1.5, 2);
-    NSBezierPath *shape = drop_path(r);
-
-    [NSGraphicsContext saveGraphicsState];
-    NSShadow *sh = [NSShadow new];
-    sh.shadowColor = rgb(0x2A0008, 0.5);
-    sh.shadowBlurRadius = 9;
-    sh.shadowOffset = NSMakeSize(0, -3);
-    [sh set];
-    [rgb(0x2B060C, 1) setFill];
-    [shape fill];
-    [NSGraphicsContext restoreGraphicsState];
-
-    [NSGraphicsContext saveGraphicsState];
-    [shape addClip];
-    CGFloat amp = _mood == MoodListening ? 1.4 + 3.2 * _voice : _mood == MoodThinking ? 2.6 : 1.0;
-    if (_level > 0.97) amp *= (1 - _level) / 0.03;
-    for (int layer = 0; layer < 2; layer++) {
-        CGFloat surface = NSMinY(r) + r.size.height * MIN(1.02, _level) + (layer ? 0 : 2.2);
-        NSBezierPath *liquid = [NSBezierPath bezierPath];
-        [liquid moveToPoint:NSMakePoint(NSMinX(r), NSMinY(r))];
-        for (CGFloat x = 0; x <= r.size.width; x += 2) {
-            CGFloat wave = amp * sin(x / r.size.width * 2 * M_PI * 1.15 + t * (layer ? 4.2 : 3.1) + (layer ? 0 : 2));
-            [liquid lineToPoint:NSMakePoint(NSMinX(r) + x, surface + wave)];
-        }
-        [liquid lineToPoint:NSMakePoint(NSMaxX(r), NSMinY(r))];
-        [liquid closePath];
-        if (layer) {
-            [[[NSGradient alloc] initWithStartingColor:rgb(0x8E0719, 1) endingColor:rgb(0xE8203A, 1)] drawInBezierPath:liquid angle:90];
-        } else {
-            [rgb(0x7A0A1A, 1) setFill];
-            [liquid fill];
-        }
+    NSRect d = NSInsetRect(self.dropRect, -PAD, -PAD);
+    float t = _still ? 0 : (float)_phase, w = (float)d.size.width, h = (float)d.size.height;
+    float squash = _pressed && !_dragged ? 3 : 0, swell = _mood == MoodListening ? 2.5f * (float)_voice : 0;
+    Blob b[40];
+    int n = liquid_drop(b, w / 2, h - (float)PAD + swell - 1.4f * (float)_stir * sinf(t * 2.6f), (float)DROP_W + swell - squash, (float)DROP_H - squash * 1.4f, 5 * (float)_stir * sinf(t * 1.9f));
+    for (int k = 0; k < 6 && _stir > 0.02; k++) {
+        float turn = k * 1.047f + t * 1.1f + .35f * sinf(t * .9f + k * 2), far = (float)_stir * (1 + .10f * sinf(t * 1.7f + k * 4));
+        b[n++] = (Blob){ w / 2 + 34 * far * cosf(turn), h / 2 + 41 * far * sinf(turn), (float)_stir * (2 + .8f * (k % 3)) };
     }
-    // A soft highlight where light would catch the curve.
-    NSBezierPath *shine = [NSBezierPath bezierPath];
-    [shine appendBezierPathWithArcWithCenter:NSMakePoint(NSMidX(r), NSMinY(r) + r.size.width / 2) radius:r.size.width * 0.35 startAngle:152 endAngle:204];
-    shine.lineWidth = 3.6;
-    shine.lineCapStyle = NSLineCapStyleRound;
-    [rgb(0xFFFFFF, 0.5) setStroke];
-    [shine stroke];
-    [NSGraphicsContext restoreGraphicsState];
-
-    // The outline carries state without relying on motion.
-    NSColor *edge = _mood == MoodAsking ? rgb(0xFFC45C, 1) : _mood == MoodListening ? rgb(0xFFFFFF, 0.9) : rgb(0xFFFFFF, 0.22);
-    shape.lineWidth = _mood == MoodAsking || _mood == MoodListening ? 2 : 1;
-    [edge setStroke];
-    [shape stroke];
+    CGFloat scale = self.window ? self.window.backingScaleFactor : 2;
+    float top = h - (float)PAD - (float)DROP_H * MIN(1, (float)_level);
+    LiquidLook look = { .scale = (float)scale, .phase = t, .surface = _level > 0.985 ? 0 : top, .wave = _mood == MoodListening ? .8f + 2.4f * (float)_voice : .8f, .pitch = 1.3f, .tint = (float)_tint, .edge = 5 };
+    // The rim carries state without relying on motion: amber asks, pale listens.
+    BOOL pale = _mood == MoodListening;
+    look.rim[0] = pale ? .97f : 1; look.rim[1] = pale ? .951f : .77f; look.rim[2] = pale ? .912f : .36f;
+    CGImageRef img = liquid_image(b, n, 6, d.size, 1, look);
+    CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(cg);
+    CGContextSetShadowWithColor(cg, CGSizeMake(0, -2), 7, rgb(0x14020A, 0.45).CGColor);
+    CGContextDrawImage(cg, d, img);
+    CGContextRestoreGState(cg);
+    CGImageRelease(img);
 }
 
 static NSDictionary *text_style(NSString *kind) {
     NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
     BOOL wraps = [@[ @"done", @"error", @"ask", @"heard", @"failed" ] containsObject:kind];
     para.lineBreakMode = wraps ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
-    NSColor *c = [kind isEqual:@"did"] ? rgb(0xE3C3C7, 1) : [kind isEqual:@"failed"] || [kind isEqual:@"error"] ? rgb(0xFFB3A8, 1) : [kind isEqual:@"ask"] ? rgb(0xFFD893, 1) : rgb(0xFFF4F4, 1);
+    NSColor *c = [kind isEqual:@"did"] ? rgb(0xA2A2A2, 1) : [kind isEqual:@"failed"] || [kind isEqual:@"error"] ? rgb(0xFF7A88, 1) : [kind isEqual:@"ask"] ? rgb(0xFFC45C, 1) : [kind isEqual:@"heard"] ? rgb(0xE3E1DD, 1) : rgb(0xF2F2F2, 1);
     NSFontWeight weight = [kind isEqual:@"ask"] ? NSFontWeightSemibold : NSFontWeightRegular;
-    NSFont *f = [NSFont systemFontOfSize:12 weight:weight];
-    if ([kind isEqual:@"heard"]) f = [NSFontManager.sharedFontManager convertFont:f toHaveTrait:NSItalicFontMask];
+    NSFont *f = [NSFont monospacedSystemFontOfSize:11.5 weight:weight];
     return @{ NSFontAttributeName : f, NSForegroundColorAttributeName : c, NSParagraphStyleAttributeName : para };
 }
 
@@ -199,12 +174,12 @@ static NSString *decorated(Note *n) {
     return n.text;
 }
 
-- (void)pill:(NSRect)r fill:(NSColor *)fill {
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:MIN(12, r.size.height / 2) yRadius:MIN(12, r.size.height / 2)];
+// A flat, square box, like the ones on blood-lang.org.
+- (void)box:(NSRect)r fill:(NSColor *)fill edge:(NSColor *)edge {
+    [edge setFill];
+    NSRectFill(r);
     [fill setFill];
-    [p fill];
-    [rgb(0xFFFFFF, 0.14) setStroke];
-    [p stroke];
+    NSRectFill(NSInsetRect(r, 1, 1));
 }
 
 // Settles every line break before typing starts, so words never jump to the
@@ -295,7 +270,7 @@ static NSString *decorated(Note *n) {
         NSString *s = [self typed:n];
         NSDictionary *style = text_style(n.kind);
         BOOL typing = n.shown < n.lines.length, ask = _mood == MoodAsking && [self isAsking:n];
-        CGFloat w = [self sizeOf:n text:s].width + (typing ? 6 : 0), h = n.height;
+        CGFloat w = [self sizeOf:n text:s].width + (typing ? 10 : 0), h = n.height;
         if (h <= 0) continue;
         if (_top ? y - h < 0 : y + h > H) break;
         NSRect r = NSMakeRect(_left ? edge : edge - w, _top ? y - h : y, w, h);
@@ -304,24 +279,30 @@ static NSString *decorated(Note *n) {
         CGContextSaveGState(cg);
         CGContextSetAlpha(cg, alpha);
         CGContextBeginTransparencyLayer(cg, NULL);
-        [self pill:r fill:rgb(0x1C0B0E, 0.94)];
+        r = NSIntegralRect(r);
+        [self box:r fill:rgb(0x0A0A0A, 1) edge:rgb(ask ? 0x6B4E1E : 0x2A2826, 1)];
+        // A red edge on what Bloodesk itself says now.
+        if (age == 0 && types(n.kind)) {
+            [rgb(ask ? 0xFFC45C : 0xE8324C, 1) setFill];
+            NSRectFill(NSMakeRect(_left ? NSMinX(r) : NSMaxX(r) - 2, NSMinY(r), 2, NSHeight(r)));
+        }
         [NSGraphicsContext saveGraphicsState];
-        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:12 yRadius:12] addClip];
+        NSRectClip(r);
         CGFloat tall = [self sizeOf:n text:s].height - 11 - ([self isAsking:n] ? 32 : 0);
         NSRect box = NSMakeRect(NSMinX(r) + 11, NSMaxY(r) - 5.5 - tall, w, tall);
         [s drawWithRect:box options:NSStringDrawingUsesLineFragmentOrigin attributes:style];
         if (typing) {
             NSString *line = [s componentsSeparatedByString:@"\n"].lastObject;
-            [rgb(0xE8203A, 1) setFill];
-            NSRectFill(NSMakeRect(NSMinX(box) + [line sizeWithAttributes:style].width + 1.5, NSMinY(box) + 2, 2, 12));
+            [rgb(0xE8324C, 1) setFill];
+            NSRectFill(NSMakeRect(NSMinX(box) + [line sizeWithAttributes:style].width + 1.5, NSMinY(box) + 1, 6, 12));
         }
         [NSGraphicsContext restoreGraphicsState];
         if (ask) {
             _yesRect = NSMakeRect(NSMinX(r) + 9, NSMinY(r) + 8, 54, 24);
             _noRect = NSMakeRect(NSMaxX(_yesRect) + 7, NSMinY(r) + 8, 54, 24);
-            [self pill:_yesRect fill:rgb(0xB80F27, 1)];
-            [self pill:_noRect fill:rgb(0x3A2024, 1)];
-            NSDictionary *b = @{ NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], NSForegroundColorAttributeName : NSColor.whiteColor };
+            [self box:_yesRect fill:rgb(0xC81E37, 1) edge:rgb(0xF4475F, 1)];
+            [self box:_noRect fill:rgb(0x131211, 1) edge:rgb(0x4A4643, 1)];
+            NSDictionary *b = @{ NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightSemibold], NSForegroundColorAttributeName : NSColor.whiteColor };
             for (int i = 0; i < 2; i++) {
                 NSString *t = i ? @"No" : @"Yes";
                 NSRect br = i ? _noRect : _yesRect;
@@ -340,14 +321,25 @@ static NSString *decorated(Note *n) {
 - (void)drawHearing {
     CGFloat s = 7 + 5 * _voice;
     NSRect d = self.dropRect;
-    [rgb(0xFFFFFF, 0.95) setFill];
+    [rgb(0xF7F2E8, 1) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(d) - s / 2, NSMinY(d) + 23 - s / 2, s, s)] fill];
+}
+
+- (NSRect)fieldRect {
+    NSRect d = self.dropRect;
+    return NSMakeRect(_left ? NSMaxX(d) + GAP : NSMinX(d) - GAP - FIELD_W, NSMidY(d) - 15, FIELD_W, 30);
+}
+
+- (void)drawField {
+    [self box:self.fieldRect fill:rgb(0x0A0A0A, 1) edge:rgb(0x2A2826, 1)];
+    [@"▸" drawAtPoint:NSMakePoint(NSMinX(self.fieldRect) + 9, NSMinY(self.fieldRect) + 7) withAttributes:@{ NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular], NSForegroundColorAttributeName : rgb(0xE8324C, 1) }];
 }
 
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
-    [self drawNotes];
     [self drawDrop];
+    [self drawNotes];
+    if (_typingField) [self drawField];
     if (_hearing) [self drawHearing];
 }
 
@@ -434,6 +426,10 @@ static NSString *decorated(Note *n) {
     int _failures;
     BOOL _changing; // the person is saying a change to the request under way
     NSRunningApplication *_target; // the last app in use that is not Bloodesk
+    Splash *_splash;
+    CGPoint _spot;       // where the travelling drop last was
+    CFTimeInterval _spotAt;
+    NSInteger _pointed;  // counts rings, so an old timer never hides a new one
 }
 
 static OSStatus on_hotkey(EventHandlerCallRef h, EventRef e, void *me) {
@@ -458,6 +454,10 @@ static OSStatus on_hotkey(EventHandlerCallRef h, EventRef e, void *me) {
     _view.still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     _panel.contentView = _view;
     __weak Widget *me = self;
+    _splash = [Splash new];
+    _splash.still = _view.still;
+    // Clicking or scrolling moves things, so a ring would point at the wrong place.
+    [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskScrollWheel handler:^(NSEvent *e) { (void)e; [me stopPointing]; }];
     _view.onClick = ^{ [me toggle]; };
     _view.onMoved = ^{ [me settle]; };
     _view.onAnswer = ^(BOOL yes) { [me answer:yes]; };
@@ -600,7 +600,7 @@ static BOOL usable(NSRunningApplication *a) {
     }
     if (_hands && _heard.length && now - _heardAt > (_view.mood == MoodAsking ? 0.7 : 1.2)) [self passOn];
     BOOL moving = _hands || _view.mood == MoodThinking || _view.mood == MoodActing;
-    if (!moving && !_view.growing && fabs(_view.level - (_view.mood == MoodFailed ? 0.16 : 1)) < 0.005) {
+    if (!moving && !_view.growing && _view.settled) {
         [_tick invalidate];
         _tick = nil;
     }
@@ -887,6 +887,7 @@ static NSString *speech_problem(NSError *e) {
         return;
     }
     if (_task) return;
+    [self stopPointing];
     NSRunningApplication *front = self.target;
     _run++;
     [self clearNotes];
@@ -977,7 +978,56 @@ static NSString *speech_problem(NSError *e) {
     }
 }
 
+#pragma mark Drawing over the app
+
+- (void)stopPointing { [_splash hideRing]; }
+
+// Where the next journey starts: where the last one ended, or the drop itself.
+- (CGPoint)setOut {
+    if (CACurrentMediaTime() - _spotAt < 4) return _spot;
+    NSPoint p = self.dropPoint;
+    return CGPointMake(p.x + DROP_W / 2, NSMaxY(NSScreen.screens.firstObject.frame) - p.y - DROP_H / 2);
+}
+
+// "x y x y ms steady" follows the real pointer.
+- (void)follow:(NSArray<NSString *> *)n {
+    if (n.count != 6) return;
+    [_splash hideRing];
+    _spot = CGPointMake(n[2].doubleValue, n[3].doubleValue);
+    _spotAt = CACurrentMediaTime();
+    [_splash flyFrom:CGPointMake(n[0].doubleValue, n[1].doubleValue) to:_spot seconds:n[4].doubleValue / 1000 steady:n[5].intValue == 1];
+}
+
+// "x y" goes to something pressed without the pointer.
+- (void)reach:(NSArray<NSString *> *)n {
+    if (n.count != 2) return;
+    [_splash hideRing];
+    CGPoint from = self.setOut;
+    _spot = CGPointMake(n[0].doubleValue, n[1].doubleValue);
+    _spotAt = CACurrentMediaTime();
+    [_splash flyFrom:from to:_spot seconds:MIN(0.4, 0.16 + hypot(_spot.x - from.x, _spot.y - from.y) / 4000) steady:NO];
+}
+
+// "x y w h words" points something out.
+- (void)point:(NSString *)text {
+    NSArray<NSString *> *n = [text componentsSeparatedByString:@" "];
+    if (n.count < 4) return;
+    CGRect r = CGRectMake(n[0].doubleValue, n[1].doubleValue, n[2].doubleValue, n[3].doubleValue);
+    CGPoint from = self.setOut;
+    _spot = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+    _spotAt = CACurrentMediaTime();
+    [_splash ring:r text:[[n subarrayWithRange:NSMakeRange(4, n.count - 4)] componentsJoinedByString:@" "] from:from];
+    _pointed++;
+}
+
 - (void)event:(NSString *)kind text:(NSString *)text {
+    if ([kind isEqual:@"move"]) { [self follow:[text componentsSeparatedByString:@" "]]; return; }
+    if ([kind isEqual:@"reach"]) { [self reach:[text componentsSeparatedByString:@" "]]; return; }
+    if ([kind isEqual:@"show"]) {
+        if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "show | %s\n", text.UTF8String);
+        if (!_ended) [self point:text];
+        return;
+    }
     if ([kind isEqual:@"did"]) [self rehearse:@"did"];
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", kind.UTF8String, text.UTF8String);
     if ([kind isEqual:@"time"] || _ended) return;
@@ -992,6 +1042,10 @@ static NSString *speech_problem(NSError *e) {
     }
     if ([kind isEqual:@"done"] || [kind isEqual:@"error"]) {
         _ended = YES;
+        if ([kind isEqual:@"error"]) [self stopPointing];
+        // The last ring stays long enough to read the answer beside it.
+        NSInteger ring = _pointed;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (ring == self->_pointed) [self stopPointing]; });
         [self endWith:kind text:text];
         // It should close by itself. If not, it must not block the next request.
         NSTask *t = _task;
@@ -1042,6 +1096,7 @@ static NSString *speech_problem(NSError *e) {
 
 - (void)stop {
     _stopping = YES;
+    [self stopPointing];
     [self closeMicrophone];
     [self hideField];
     if (_changing) { [self endWith:@"error" text:@"Stopped."]; return; }
@@ -1059,12 +1114,17 @@ static NSString *speech_problem(NSError *e) {
     NSPoint at = self.dropPoint;
     _view.typingField = YES;
     [self fitWithDropAt:at];
-    NSRect d = _view.dropRect;
-    CGFloat w = FIELD_W;
-    _field = [[NSTextField alloc] initWithFrame:NSMakeRect(_view.left ? NSMaxX(d) + 12 : NSMinX(d) - 12 - w, NSMidY(d) - 14, w, 26)];
-    _field.placeholderString = _changing ? @"What should I change?" : @"What should I do?";
-    _field.bezelStyle = NSTextFieldRoundedBezel;
-    _field.font = [NSFont systemFontOfSize:13];
+    NSRect box = _view.fieldRect;
+    NSFont *mono = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular];
+    _field = [[NSTextField alloc] initWithFrame:NSMakeRect(NSMinX(box) + 24, NSMinY(box) + 6, NSWidth(box) - 32, 18)];
+    _field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:_changing ? @"what should I change?" : @"what should I do?" attributes:@{ NSFontAttributeName : mono, NSForegroundColorAttributeName : rgb(0x8A8784, 1) }];
+    _field.bordered = NO;
+    _field.drawsBackground = NO;
+    _field.focusRingType = NSFocusRingTypeNone;
+    _field.textColor = rgb(0xF2F2F2, 1);
+    _field.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _field.cell.scrollable = YES;
+    _field.font = mono;
     _field.delegate = self;
     _field.target = self;
     _field.action = @selector(typed);
@@ -1160,7 +1220,7 @@ int32_t bloodesk_widget_run(void) {
 }
 
 // Draws a view over a half light, half dark backdrop.
-static NSBitmapImageRep *draw_shot(DropView *v, NSSize canvas, CGFloat scale) {
+static NSBitmapImageRep *blank_shot(NSSize canvas, CGFloat scale, void (^draw)(void)) {
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)(canvas.width * scale) pixelsHigh:(NSInteger)(canvas.height * scale) bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
     rep.size = canvas;
     [NSGraphicsContext saveGraphicsState];
@@ -1169,9 +1229,13 @@ static NSBitmapImageRep *draw_shot(DropView *v, NSSize canvas, CGFloat scale) {
     NSRectFill(NSMakeRect(0, 0, canvas.width, canvas.height));
     [rgb(0x23262B, 1) setFill];
     NSRectFill(NSMakeRect(0, 0, canvas.width, canvas.height / 2));
-    [v drawRect:v.bounds];
+    draw();
     [NSGraphicsContext restoreGraphicsState];
     return rep;
+}
+
+static NSBitmapImageRep *draw_shot(DropView *v, NSSize canvas, CGFloat scale) {
+    return blank_shot(canvas, scale, ^{ [v drawRect:v.bounds]; });
 }
 
 #define LONG_ANSWER @"The picture shows a small harbour at dusk. Four fishing boats, two red and two blue, are tied to a wooden pier, and their lamps are already lit. Behind them a row of white houses climbs a green hill, with a stone lighthouse at the top. The sky fades from orange near the water to deep violet, and the whole scene is reflected in the calm sea. A person in a yellow raincoat is walking a dog along the pier."
@@ -1209,6 +1273,22 @@ int32_t bloodesk_widget_shots(const uint8_t *dir, size_t len) {
             NSBitmapImageRep *rep = draw_shot(v, v.bounds.size, 2);
             NSString *f = [d stringByAppendingPathComponent:[s[0] stringByAppendingString:@".png"]];
             if (![[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:f atomically:YES]) return -1;
+        }
+
+        // The travelling drop, then a ring around a button.
+        NSSize table = NSMakeSize(640, 360);
+        Splash *sp = [Splash new];
+        [sp flyFrom:CGPointMake(600, 320) to:CGPointMake(130, 90) seconds:0.24 steady:NO];
+        for (int i = 0; i < 160; i++) {
+            if (i == 60) [sp ring:CGRectMake(300, 150, 120, 26) text:@"Pick a size here" from:CGPointMake(130, 90)];
+            double t = (i < 60 ? i : i - 60) / 60.0;
+            NSBitmapImageRep *rep = blank_shot(table, 2, ^{
+                [rgb(0xD8D4CE, 1) setFill];
+                NSRectFill(NSMakeRect(300, table.height - 176, 120, 26));
+                [sp drawAt:t size:table];
+            });
+            if (i == 6 || i == 11 || i == 18 || i == 26 || i == 34 || i == 72 || i == 84 || i == 140)
+                [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[d stringByAppendingPathComponent:[NSString stringWithFormat:@"trail%03d.png", i]] atomically:YES];
         }
 
         // One request from start to finish, at 15 frames a second.

@@ -118,3 +118,12 @@ test "pages get more questions than apps" {
     assert bloodesk.gate.page("Next picture") == bloodesk.gate.Verdict.Allow
     assert bloodesk.gate.click("Download now") == bloodesk.gate.Verdict.Allow
 }
+
+test "showing needs a place and words, and comes last" {
+    let p = bloodesk.planner.read(r#"{"actions":[{"tool":"scroll","id":2,"text":"down"},{"tool":"show","id":7,"text":"Pick a size here"}],"done":true,"say":"Here."}"#)?
+    assert p.actions[1].tool == "show"
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"show","x":5,"y":9,"text":"Here"}],"done":false}"#)).is_ok()
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"show","id":7}],"done":false}"#)).is_err()
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"show","text":"Here"}],"done":false}"#)).is_err()
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"show","id":7,"text":"Here"},{"tool":"click","id":7}],"done":false}"#)).is_err()
+}

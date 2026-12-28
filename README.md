@@ -52,7 +52,7 @@ blood build -o build/bloodesk
 ./build/bloodesk --app TextEdit do "work out 17 times 23 in Calculator and add the result here"
 ```
 
-It can click, right-click, type, press shortcuts, scroll, drag, and open or switch
+It can point things out, click, right-click, type, press shortcuts, scroll, drag, and open or switch
 apps. Apps are found by the name you see or their English file name.
 
 macOS asks for Accessibility access for the app you run Bloodesk from, such as Terminal.
@@ -110,6 +110,15 @@ Using the mouse or keyboard pauses it; if you say nothing for 15 seconds, it sto
 You can also click the drop or press the shortcut to say a change, and click again
 to stop. Turn the open microphone off with Listen While Working in the menu.
 
+**Ask where something is**, such as "where do I change the text size?" or "show me how
+to export this". Bloodesk puts a ring around it and says what to do, without
+clicking or typing for you. When there are several steps, it waits up to two minutes
+for you to do each one, then points at the next. Tell it to do it for you at any time.
+
+- A drop travels to wherever Bloodesk acts and leaves a stain that dries up in
+  about half a second. When it needs the pointer, the pointer moves with the drop,
+  which takes up to a quarter of a second. Neither gets in the way of your clicks.
+  Reduce Motion turns the travelling off.
 - The liquid follows your voice while it listens and drains if something fails.
 - Small labels show what it heard, a short reason for each step and what it did.
   The reasons are written by Claude for you to read; they are not its raw
@@ -129,7 +138,9 @@ it is signed with a lasting identity, such as a self-signed code signing
 certificate in your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file
 called `.signing-identity`.
 
-The logic is Blood; the window, drawing and speech are Objective-C.
+The logic is Blood; the window, drawing and speech are Objective-C. The look follows
+the blood on [blood-lang.org](https://blood-lang.org); see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## Safety
 
@@ -151,6 +162,8 @@ The logic is Blood; the window, drawing and speech are Objective-C.
   with planted instructions it did both. This lowers the risk but does not remove it.
 - Asks about more in browsers: also sign in, accept, allow, download, install,
   share, reply and upload.
+- Once it is showing you how to do something, it refuses its own clicks, typing and
+  keys until you say something.
 - Uses the mouse only where the target app is really under the pointer.
 - Clicks a point in a picture only if the screen still looks the same there.
 
@@ -159,7 +172,8 @@ The logic is Blood; the window, drawing and speech are Objective-C.
 Refusing real password fields has not been tested live. Live screen recording has
 been tried in Preview, and Bloodesk has drawn a simple picture in Brave; both were
 one-off tries. Pausing is checked before each
-action, so the one under way finishes first.
+action, so the one under way finishes first. Pointing things out has been tried in a
+small practice app only.
 
 Continuous video, non-US keyboard layouts for
 shortcuts, and apps that expose no accessibility information.

@@ -157,6 +157,9 @@ static int owns(int32_t pid, CGPoint p) {
     return owner == pid;
 }
 
+static void event_line(const char *kind, NSString *text);
+static int g_events;
+
 static void mouse(CGEventType type, CGPoint p, CGMouseButton button) {
     CGEventRef e = CGEventCreateMouseEvent(NULL, type, p, button);
     if (!e) return;
@@ -164,13 +167,116 @@ static void mouse(CGEventType type, CGPoint p, CGMouseButton button) {
     CFRelease(e);
 }
 
+static BOOL is_role(AXUIElementRef el, CFStringRef role) {
+    CFTypeRef r = NULL;
+    BOOL yes = AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &r) == kAXErrorSuccess && r && CFEqual(r, role);
+    if (r) CFRelease(r);
+    return yes;
+}
+
+static CGRect frame_of(AXUIElementRef el) {
+    CGRect f = CGRectZero;
+    CFTypeRef v = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &v) == kAXErrorSuccess && v) { AXValueGetValue(v, kAXValueCGPointType, &f.origin); CFRelease(v); }
+    v = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &v) == kAXErrorSuccess && v) { AXValueGetValue(v, kAXValueCGSizeType, &f.size); CFRelease(v); }
+    return f;
+}
+
+// A menu item last pointed at. Submenus open when the pointer rests on them, so
+// resting there counts as doing the step.
+static CGRect g_rest;
+
+// Finds where to point for an element. Something in a closed menu is not on
+// screen, so the answer is then the menu that leads to it. `x`, `y`, `w` and `h`
+// are the part of the element that can show, from the snapshot. Writes
+// "x y w h" and, for a menu, a tab and its name. Bytes written, -1 if it is not
+// visible.
+int64_t bloodesk_place(int32_t pid, int64_t id, int64_t x, int64_t y, int64_t w, int64_t h, uint8_t *out, size_t cap) {
+    g_rest = CGRectZero;
+    if (id < 0 || id >= g_count) return -1;
+    @autoreleasepool {
+        AXUIElementRef el = (AXUIElementRef)CFRetain(g_elements[id]);
+        CGRect f = CGRectMake(x, y, w, h);
+        NSString *via = nil;
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        while (is_role(el, kAXMenuItemRole)) {
+            // On screen only if it is what a pointer there would touch.
+            AXUIElementRef hit = NULL;
+            f = frame_of(el);
+            BOOL open = f.size.height > 0 && AXUIElementCopyElementAtPosition(sys, (float)CGRectGetMidX(f), (float)CGRectGetMidY(f), &hit) == kAXErrorSuccess && hit && CFEqual(hit, el);
+            if (hit) CFRelease(hit);
+            if (open) break;
+            // Up past the menu to the item that opens it.
+            AXUIElementRef up = el;
+            do {
+                CFTypeRef parent = NULL;
+                AXUIElementCopyAttributeValue(up, kAXParentAttribute, &parent);
+                CFRelease(up);
+                up = (AXUIElementRef)parent;
+            } while (up && is_role(up, kAXMenuRole));
+            if (!up) { CFRelease(sys); return -1; }
+            el = up;
+            f = frame_of(el);
+            CFTypeRef t = NULL;
+            AXUIElementCopyAttributeValue(el, kAXTitleAttribute, &t);
+            via = has_text(t) ? [(__bridge NSString *)t copy] : @"this menu";
+            if (t) CFRelease(t);
+        }
+        BOOL bar = is_role(el, kAXMenuBarItemRole);
+        g_rest = is_role(el, kAXMenuItemRole) ? f : CGRectZero;
+        CFRelease(sys);
+        CFRelease(el);
+        CGPoint mid = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        CGDirectDisplayID d;
+        uint32_t on = 0;
+        if (f.size.width < 1 || f.size.height < 1 || CGGetDisplaysWithPoint(mid, 1, &d, &on) != kCGErrorSuccess || !on) return -1;
+        // The menu bar can answer for another process; anything else must be the app's.
+        if (!bar && !owns(pid, mid)) return -1;
+        NSString *s = [NSString stringWithFormat:@"%.0f %.0f %.0f %.0f%@%@", f.origin.x, f.origin.y, f.size.width, f.size.height, via ? @"\t" : @"", via ?: @""];
+        NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
+        if (data.length > cap) return -1;
+        memcpy(out, data.bytes, data.length);
+        return (int64_t)data.length;
+    }
+}
+
+// Takes the pointer to `p` in a moment short enough not to be waited for, and
+// tells the widget, which draws the drop that travels with it. From the terminal,
+// or with Reduce Motion, the pointer simply jumps.
+static void glide(CGPoint p) {
+    CGEventRef e = CGEventCreate(NULL);
+    CGPoint a = e ? CGEventGetLocation(e) : p;
+    if (e) CFRelease(e);
+    double far = hypot(p.x - a.x, p.y - a.y), ms = MIN(220, 80 + far * 0.15);
+    if (g_events && far > 3 && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        event_line("move", [NSString stringWithFormat:@"%.0f %.0f %.0f %.0f %.0f 0", a.x, a.y, p.x, p.y, ms]);
+        uint64_t start = bloodesk_now_ns();
+        for (;;) {
+            double t = (double)(bloodesk_now_ns() - start) / 1e6 / ms, k = 1 - pow(1 - MIN(1, t), 3);
+            if (t >= 1) break;
+            mouse(kCGEventMouseMoved, CGPointMake(a.x + (p.x - a.x) * k, a.y + (p.y - a.y) * k), kCGMouseButtonLeft);
+            usleep(7000);
+        }
+    } else if (g_events) event_line("move", [NSString stringWithFormat:@"%.0f %.0f %.0f %.0f 0 0", p.x, p.y, p.x, p.y]);
+    mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft);
+}
+
+// Shows the drop going to something about to be pressed without the pointer.
+// Costs no time: nothing waits for it.
+void bloodesk_reach(int32_t pid, int64_t x, int64_t y) {
+    if (g_events && owns(pid, CGPointMake(x, y))) event_line("reach", [NSString stringWithFormat:@"%lld %lld", x, y]);
+}
+
+
 // -1 no access, -3 another app is under the point.
 int32_t bloodesk_click(int32_t pid, int64_t x, int64_t y, int32_t right) {
     if (!AXIsProcessTrusted()) return -1;
     CGPoint p = CGPointMake(x, y);
     if (!owns(pid, p)) return -3;
     CGMouseButton b = right ? kCGMouseButtonRight : kCGMouseButtonLeft;
-    mouse(kCGEventMouseMoved, p, b);
+    glide(p);
+    if (!owns(pid, p)) return -3; // something may have come up on the way
     mouse(right ? kCGEventRightMouseDown : kCGEventLeftMouseDown, p, b);
     mouse(right ? kCGEventRightMouseUp : kCGEventLeftMouseUp, p, b);
     return 0;
@@ -182,7 +288,8 @@ int32_t bloodesk_scroll(int32_t pid, int64_t x, int64_t y, int64_t dx, int64_t d
     if (!AXIsProcessTrusted()) return -1;
     CGPoint p = CGPointMake(x, y);
     if (!owns(pid, p)) return -3;
-    mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft);
+    glide(p);
+    if (!owns(pid, p)) return -3;
     const int steps = 10; // small turns, because some apps ignore one big one
     for (int i = 0; i < steps; i++) {
         int32_t sy = (int32_t)(dy * (i + 1) / steps - dy * i / steps), sx = (int32_t)(dx * (i + 1) / steps - dx * i / steps);
@@ -201,10 +308,13 @@ int32_t bloodesk_drag(int32_t pid, int64_t x, int64_t y, int64_t tx, int64_t ty)
     if (!AXIsProcessTrusted()) return -1;
     CGPoint a = CGPointMake(x, y), b = CGPointMake(tx, ty);
     if (!owns(pid, a) || !owns(pid, b)) return -3;
-    mouse(kCGEventMouseMoved, a, kCGMouseButtonLeft);
+    glide(a);
+    if (!owns(pid, a) || !owns(pid, b)) return -3;
     mouse(kCGEventLeftMouseDown, a, kCGMouseButtonLeft);
     usleep(60000);
     const int steps = 24;
+    // Each step really takes about 10 ms.
+    if (g_events) event_line("move", [NSString stringWithFormat:@"%.0f %.0f %.0f %.0f %d 1", a.x, a.y, b.x, b.y, steps * 10]);
     for (int i = 1; i <= steps; i++) {
         double t = (double)i / steps;
         mouse(kCGEventLeftMouseDragged, CGPointMake(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t), kCGMouseButtonLeft);
@@ -306,6 +416,8 @@ int32_t bloodesk_key(int32_t pid, int32_t code, uint64_t flags) {
 // it, so Bloodesk's own clicks and keys are told apart for certain. It keeps only
 // the time, never what was typed.
 static _Atomic uint64_t g_person_ns = 0;
+static _Atomic uint64_t g_pressed_ns = 0; // the last click or key press alone
+static _Atomic int g_pressed_key = 0;
 static _Atomic int g_listening = 0;
 static CFMachPortRef g_tap;
 
@@ -315,7 +427,14 @@ static CGEventRef on_input(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         CGEventTapEnable(g_tap, true);
         return e;
     }
-    if (CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID) != getpid()) g_person_ns = bloodesk_now_ns();
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID) != getpid()) {
+        uint64_t now = bloodesk_now_ns();
+        g_person_ns = now;
+        if (type == kCGEventKeyDown || type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventLeftMouseDragged) {
+            g_pressed_key = type == kCGEventKeyDown;
+            g_pressed_ns = now;
+        }
+    }
     return e;
 }
 
@@ -512,6 +631,11 @@ uint64_t bloodesk_answered_ns(void) { return g_answered_ns; }
 // listening, to stdout as "kind<TAB>text" with one event per line.
 static int g_events = 0;
 
+static void event_line(const char *kind, NSString *text) {
+    fprintf(stdout, "%s\t%s\n", kind, text.UTF8String);
+    fflush(stdout);
+}
+
 // An agent must never outlive the widget that shows what it is doing and lets
 // the person stop it. The planner it started goes at the same moment.
 static void leave(void) {
@@ -630,6 +754,28 @@ int64_t bloodesk_note(int64_t ms, int32_t take, uint8_t *out, size_t cap) {
     if (!d.length || d.length > cap) return 0;
     memcpy(out, d.bytes, d.length);
     return (int64_t)d.length;
+}
+
+// Waits up to `ms` for the person to do what they were shown. 1 once they have
+// clicked, typed or rested on a menu item, and then been still for a moment, 2 if they are saying
+// something, 0 if nothing happened.
+int32_t bloodesk_step(int64_t ms) {
+    uint64_t start = bloodesk_now_ns(), end = start + (uint64_t)ms * 1000000;
+    while (bloodesk_now_ns() < end) {
+        if (bloodesk_spoken(50)) return 2;
+        if (!g_inbox) usleep(50000);
+        uint64_t at = g_pressed_ns, now = bloodesk_now_ns();
+        // Typing goes on for a while; a click is over at once, and long enough
+        // passes for a press on the drop itself to arrive as speech instead.
+        if (at > start && now - at > (g_pressed_key ? 1600000000ull : 700000000ull)) return 1;
+        if (g_rest.size.width > 0 && g_person_ns > start && now - g_person_ns > 900000000ull) {
+            CGEventRef e = CGEventCreate(NULL);
+            BOOL in = e && CGRectContainsPoint(g_rest, CGEventGetLocation(e));
+            if (e) CFRelease(e);
+            if (in) return 1;
+        }
+    }
+    return 0;
 }
 
 // How the latest note came in: 0 on purpose, 1 heard, 2 heard early.
