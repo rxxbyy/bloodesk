@@ -1,0 +1,44 @@
+namespace bloodesk.keys
+
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub code: i32
+    pub flags: u64
+}
+
+priv struct Named { name: str, code: i32 }
+
+/// macOS virtual key codes. Letters are the US layout's positions.
+const NAMES: [Named; 34] = [
+    Named { name: "return", code: 36 }, Named { name: "enter", code: 36 }, Named { name: "tab", code: 48 },
+    Named { name: "space", code: 49 }, Named { name: "escape", code: 53 }, Named { name: "left", code: 123 },
+    Named { name: "right", code: 124 }, Named { name: "down", code: 125 }, Named { name: "up", code: 126 },
+    Named { name: "a", code: 0 }, Named { name: "s", code: 1 }, Named { name: "d", code: 2 },
+    Named { name: "f", code: 3 }, Named { name: "h", code: 4 }, Named { name: "g", code: 5 },
+    Named { name: "z", code: 6 }, Named { name: "x", code: 7 }, Named { name: "c", code: 8 },
+    Named { name: "v", code: 9 }, Named { name: "b", code: 11 }, Named { name: "q", code: 12 },
+    Named { name: "w", code: 13 }, Named { name: "e", code: 14 }, Named { name: "r", code: 15 },
+    Named { name: "y", code: 16 }, Named { name: "t", code: 17 }, Named { name: "o", code: 31 },
+    Named { name: "u", code: 32 }, Named { name: "i", code: 34 }, Named { name: "p", code: 35 },
+    Named { name: "l", code: 37 }, Named { name: "k", code: 40 }, Named { name: "n", code: 45 },
+    Named { name: "m", code: 46 },
+]
+
+/// Reads "return" or "cmd+shift+z".
+pub fn parse(text: str) -> Option<Chord> {
+    let flags: u64 = 0
+    let parts = bloodesk.command.lower(text).split("+")
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        if i + 1 < parts.len() {
+            let bit: u64 = if p == "cmd" { 0x100000 } else if p == "shift" { 0x20000 } else if p == "alt" { 0x80000 } else if p == "ctrl" { 0x40000 } else { 0 }
+            if bit == 0 { return .None }
+            flags = flags | bit
+            continue
+        }
+        for n in NAMES {
+            if n.name == p { return .Some(Chord { code: n.code, flags }) }
+        }
+    }
+    .None
+}

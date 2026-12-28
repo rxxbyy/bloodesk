@@ -1,0 +1,14 @@
+Package {
+    name: "bloodesk"
+    version: "0.1.0"
+    entry: "bloodesk.main"
+    caps: [.Env, .Stdio, .Clock, .Process]
+    ffi: Ffi {
+        symbols: ["bloodesk_*"]
+        macos: Link {
+            c_sources: ["native/bloodesk_native.m", "native/bloodesk_widget.m", "native/bloodesk_eyes.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "Speech", "AVFoundation", "QuartzCore", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "ImageIO"]
+        }
+    }
+}

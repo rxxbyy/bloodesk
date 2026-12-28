@@ -1,0 +1,118 @@
+/// Talks to the person's own signed-in `claude` command. Bloodesk never sees their
+/// login: the command handles that itself.
+namespace bloodesk.claude
+
+pub struct Unavailable { pub why: str }
+
+const TIMEOUT_NS: u64 = 120_000_000_000
+
+/// Only what the command needs. Leaving out ANTHROPIC_API_KEY and the like
+/// keeps it on the subscription instead of quietly billing an API account.
+priv fn clean_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR", "HTTPS_PROXY", "NO_PROXY"] {
+        if std.sys.Env.var(name) is .Some(v) { out.push("$name=$v") }
+    }
+    out
+}
+
+/// One running conversation with the command.
+pub struct Talk {
+    child: std.sys.PipeChild
+    buf: std.bytes.Bytes
+    /// Start of the first line not handled yet.
+    from: u64
+    /// The answer as far as it has been written.
+    text: str
+}
+
+pub enum Heard {
+    /// The answer so far.
+    Part(str)
+    /// The finished answer.
+    Whole(str)
+}
+
+/// Starts the command and returns at once, so it warms up while the screen is read.
+pub fn start(system: str) -> Talk needs { std.sys.Process, std.sys.Env } fails { Unavailable } {
+    let cmd = std.sys.command(std.sys.Env.var("BLOODESK_CLAUDE") ?? "claude")
+    cmd.args = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--model", std.sys.Env.var("BLOODESK_MODEL") ?? "opus", "--effort", "low",
+        "--tools", "", "--strict-mcp-config", "--safe-mode", "--disable-slash-commands",
+        "--no-session-persistence", "--system-prompt", system.clone(),
+    ]
+    cmd.env = .Some(clean_env())
+    cmd.cwd = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail Unavailable { why: "Could not start the claude command. Install Claude Code, then run: claude auth login" } }
+    Talk { child: child, buf: std.bytes.Bytes.new(), from: 0, text: "" }
+}
+
+pub fn stop(move t: Talk) needs { std.sys.Process } { t.child.abort() }
+
+/// One user message in the command's line-per-message input format. `pictures`
+/// holds ready-made message parts, each followed by a comma, or nothing.
+pub fn message(text: str, pictures: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len() + pictures.len() + 160)
+    b.push_str(r#"{"type":"user","message":{"role":"user","content":["#)
+    b.push_bytes(pictures)
+    b.push_str(r#"{"type":"text","text":"#)
+    std.json.push_str(mut b, text)
+    b.push_str("}]}}\n")
+    b
+}
+
+/// The words one output line adds to the answer being written, if any.
+pub fn piece(line: [u8]) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    if c.str_or("type", "")? != "stream_event" { return "" }
+    let e = c.field("event")?
+    if e.str_or("type", "")? != "content_block_delta" { return "" }
+    e.field("delta")?.str_or("text", "")?
+}
+
+/// The answer in one output line: `.None` for progress events.
+pub fn answer(line: [u8]) -> Option<str> fails { Unavailable, std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    if c.str_or("type", "")? != "result" { return .None }
+    let text = c.str_or("result", "")?
+    if c.bool_or("is_error", false)? { fail Unavailable { why: "Claude could not answer: $text" } }
+    .Some(text)
+}
+
+pub fn say(mut t: Talk, text: str, pictures: [u8]) needs { std.sys.Process } fails { Unavailable } {
+    t.text = ""
+    let msg = message(text, pictures)
+    t.child.write_all(msg.view_of()) catch { _ => fail Unavailable { why: "The claude command closed early. Try: claude auth status" } }
+}
+
+/// Waits for more of the answer.
+pub fn hear(mut t: Talk) -> Heard needs { std.sys.Process } fails { Unavailable } {
+    let seen = t.from
+    loop {
+        for i in seen..t.buf.len() {
+            if t.buf.byte(i) != '\n' { continue }
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(t.buf.view_range(t.from, i))
+            t.from = i + 1
+            let got = answer(line.view_of()) catch {
+                Unavailable { why } => fail Unavailable { why: why.clone() },
+                std.json.Bad { .. } => fail Unavailable { why: "The claude command sent something Bloodesk could not read." },
+            }
+            if got is .Some(whole) { return .Whole(whole.clone()) }
+            let more = piece(line.view_of()) catch { _ => fail Unavailable { why: "The claude command sent something Bloodesk could not read." } }
+            if !more.is_empty() {
+                t.text.push(more)
+                return .Part(t.text.clone())
+            }
+        }
+        if t.from == t.buf.len() {
+            t.buf.clear()
+            t.from = 0
+        }
+        seen = t.buf.len()
+        let n = t.child.read_within(mut t.buf, TIMEOUT_NS) catch { _ => fail Unavailable { why: "Claude did not answer in time." } }
+        if n == 0 { fail Unavailable { why: "The claude command closed early. Try: claude auth status" } }
+    }
+}

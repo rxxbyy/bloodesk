@@ -1,0 +1,143 @@
+# Bloodesk
+
+Operate your Mac by telling it what to do. Bloodesk is a small open source
+computer-use agent written in [Blood](https://github.com/anomalyco/blood), with
+a thin Objective-C layer for macOS calls.
+
+It is an independent project, inspired by the publicly described idea behind
+products like OpenAI's Skydive. It is not affiliated with OpenAI and contains
+none of its code.
+
+**Status: early prototype.** It has been tried in TextEdit and Preview, on one Mac
+(macOS 27, Spanish). Expect rough edges elsewhere.
+
+## How it stays fast
+
+- **Reads structure first.** The accessibility tree gives exact labels and
+  positions as text. Pictures are for what it leaves out, such as unlabelled icons.
+- **Records locally, sends little.** The app's windows are recorded in memory.
+  Each turn sends one sharp picture and up to three small ones from moments when
+  something changed.
+- **Starts before Claude has finished.** The first action runs as soon as it is
+  written, and the next look waits only until the screen stops changing.
+- **Skips the model when it can.** `click Save` is matched and pressed locally.
+- **Several actions per turn, one warm process.** Claude can return a whole
+  sequence at once, and the command stays open between turns.
+
+Measured on an Apple M3 with a small TextEdit window (33 elements):
+
+| Step | Time |
+|---|---|
+| Read the screen from macOS | 30 ms median, 66 ms p95 |
+| Find the target | about 0.001 ms |
+| Whole direct command (`click`, `type`, `press`) | 0.16 to 0.25 s |
+| Prepare one recorded frame | about 5 ms |
+| Claude finds an unlabelled icon in a picture | first action after 1.6 to 2.2 s (four rehearsals) |
+
+Planned requests are mostly spent waiting for Claude. These are Bloodesk's own
+numbers, not a comparison with any other product.
+
+## Use
+
+Needs macOS 15+ on Apple silicon, Xcode's command line tools and Blood 0.0.25.
+
+```sh
+blood build -o build/bloodesk
+./build/bloodesk request-access
+./build/bloodesk status
+./build/bloodesk --app TextEdit look
+./build/bloodesk --app TextEdit do "click Bold"
+./build/bloodesk --app TextEdit do "write a haiku about wind and make it bold"
+```
+
+macOS asks for Accessibility access for the app you run Bloodesk from, such as Terminal.
+
+Multi-step requests are planned by your own signed-in
+[Claude Code](https://code.claude.com/docs) command, so there is no API key to
+set up. Install it and run `claude auth login` once. Bloodesk starts the unmodified
+`claude` command, never reads its login, and does not pass `ANTHROPIC_API_KEY`
+on to it. Planning uses your own plan's allowance, so use it only for yourself:
+Anthropic does not let developers route other people's requests through a
+subscription.
+
+## What Bloodesk sees and sends
+
+The labels and visible text of the target app are sent to Claude with each
+planned step. With Screen Recording allowed, so are pictures of that app's
+windows, and only that app's. Recording runs only during a planned request, holds
+the last 8 seconds in memory, is never written to disk, and is wiped and paused
+while a password field is active. Anything else visible in the app's windows can
+be in the pictures. Without Screen Recording, Bloodesk works from labels alone.
+ `BLOODESK_MODEL` picks another model (default `opus`).
+
+To see a plan without anything being touched, give it a saved screen: ten
+tab-separated fields per line (id, x, y, width, height, enabled, password field,
+on, role, label).
+
+```sh
+printf '0\t0\t0\t9\t9\t1\t0\t0\tAXButton\tBold\n' | ./build/bloodesk rehearse "make it bold and tell me"
+```
+
+Add `--picture FILE` before `rehearse` to include a picture of the screen.
+
+## The widget
+
+```sh
+./scripts/bundle.sh
+open build/Bloodesk.app
+```
+
+A blood drop floats over every app, full-screen ones included. Click it, or press
+Control+Option+Space, and say what you want done in the app you are using. It
+starts when you pause. Click it again to stop.
+
+- The liquid follows your voice while it listens and drains if something fails.
+- Small labels show what it heard, a short reason for each step and what it did.
+  The reasons are written by Claude for you to read; they are not its raw
+  internal reasoning.
+- Answers type themselves out in a label that grows with the text, and stay while
+  the pointer rests on them. Reduce Motion shows them at once.
+- Risky steps show Yes and No buttons beside the drop.
+- Drag it anywhere. Right-click to type instead, change the listening language or quit.
+
+Speech is recognised on your Mac and is not recorded; the resulting text goes to
+Claude if the request needs planning. Bloodesk.app needs its own Accessibility,
+Microphone, Speech Recognition and (optionally) Screen Recording permissions. Rebuilding it resets them unless
+it is signed with a lasting identity, such as a self-signed code signing
+certificate in your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file
+called `.signing-identity`.
+
+The logic is Blood; the window, drawing and speech are Objective-C.
+
+## Safety
+
+- Asks before pressing anything labelled like send, delete, pay or submit, and
+  before planned Return, line breaks and any shortcut not on a short safe list.
+  The label list is English and Spanish. Claude can flag more in any language,
+  but unlabelled icons can still slip through. `--yes` turns the questions off.
+- Sends keystrokes only to the target app, never to whatever has focus, and
+  reads typed text back before reporting success.
+- Never types into password fields or reads their contents.
+- Stops a planned run when you use the mouse or keyboard. It listens for the time
+  and sender of input events, never what was typed.
+- Clicks a point in a picture only if the screen still looks the same there.
+
+## Not there yet
+
+Refusing real password fields and the covered-window check are built but have
+not been tested live. Live screen recording has been tried on
+one real app, Preview; clicking unlabelled things has only been rehearsed on saved
+pictures. The takeover stop is checked
+before each action, so the one under way finishes first. Moving the
+cursor with cmd+down always asks first, which makes appending text clumsy.
+
+Continuous video, drag and scroll, non-US keyboard
+layouts for shortcuts, and apps that expose no accessibility information.
+
+## Test
+
+```sh
+blood test
+```
+
+MIT licensed.

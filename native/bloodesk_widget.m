@@ -1,0 +1,1031 @@
+// The Bloodesk widget: a drop of blood that floats over every app, with small
+// labels for what it heard, why it is acting and what it did.
+//
+// The widget holds no agent logic. It runs `bloodesk --events do ...` as a child,
+// shows the events that come back, and answers its questions.
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
+#import <Speech/Speech.h>
+#include <mach-o/dyld.h>
+
+typedef NS_ENUM(NSInteger, Mood) { MoodIdle, MoodListening, MoodThinking, MoodActing, MoodAsking, MoodDone, MoodFailed };
+
+static const CGFloat DROP_W = 50, DROP_H = 68, PAD = 22, GAP = 12;
+static const CGFloat LABEL_MAX = 480, FIELD_W = 250;
+
+static NSColor *rgb(int hex, CGFloat a) {
+    return [NSColor colorWithSRGBRed:((hex >> 16) & 255) / 255.0 green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:a];
+}
+
+@interface Note : NSObject
+@property NSString *kind, *text;
+@property NSString *lines;  // text with its final line breaks already in place
+@property CGFloat wrapped;  // the width those breaks were made for
+@property double shown;     // characters typed so far
+@property CGFloat height;   // drawn height, easing towards the text's
+@end
+@implementation Note
+@end
+
+@interface DropView : NSView
+@property(nonatomic) Mood mood;
+@property NSMutableArray<Note *> *notes;
+@property CGFloat voice;    // 0...1, live microphone level
+@property CGFloat level;    // how full the drop is drawn
+@property BOOL left, top;   // which side of the panel the drop sits on
+@property double phase;     // seconds, drives the liquid
+@property BOOL still;       // Reduce Motion
+@property NSRect yesRect, noRect;
+@property CGFloat roomW, roomH; // space for labels between the drop and the far screen edges
+@property BOOL typingField;     // keep room for the text field
+@property(copy) void (^onClick)(void);
+@property(copy) void (^onMoved)(void);
+@property(copy) void (^onAnswer)(BOOL yes);
+@property(copy) NSMenu * (^onMenu)(void);
+- (NSRect)dropRect;
+- (void)note:(NSString *)kind text:(NSString *)text;
+- (void)step:(double)dt;
+- (NSSize)fittingPanel;
+- (BOOL)growing;
+@end
+
+// Kinds that Bloodesk says, as opposed to what it heard or did.
+static BOOL types(NSString *kind) {
+    return [@[ @"done", @"error", @"ask", @"why" ] containsObject:kind];
+}
+
+@implementation DropView {
+    NSPoint _grab, _origin;
+    BOOL _pressed, _dragged;
+}
+
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) {
+        _notes = [NSMutableArray array];
+        _level = 1;
+        _roomW = LABEL_MAX;
+        _roomH = 800;
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+
+- (NSRect)dropRect {
+    return NSMakeRect(_left ? PAD : self.bounds.size.width - PAD - DROP_W, _top ? self.bounds.size.height - PAD - DROP_H : PAD, DROP_W, DROP_H);
+}
+
+- (void)note:(NSString *)kind text:(NSString *)text {
+    if (!text.length) return;
+    Note *last = _notes.lastObject;
+    // Speech arrives as a growing sentence and "Thinking" is only a placeholder:
+    // both are replaced in place rather than stacked.
+    if (last && (([kind isEqual:@"heard"] && [last.kind isEqual:@"heard"]) || [last.kind isEqual:@"think"])) {
+        last.kind = kind;
+        last.text = text;
+        last.wrapped = 0;
+        last.shown = types(kind) ? 0 : 1e9;
+    } else {
+        Note *n = [Note new];
+        n.kind = kind;
+        n.text = text;
+        n.shown = types(kind) ? 0 : 1e9;
+        [_notes addObject:n];
+    }
+    while (_notes.count > 5) [_notes removeObjectAtIndex:0];
+    self.needsDisplay = YES;
+}
+
+- (void)step:(double)dt {
+    _phase += dt;
+    CGFloat want = _mood == MoodListening ? 0.34 + 0.6 * _voice : _mood == MoodFailed ? 0.16 : _mood == MoodThinking ? 0.72 : 1;
+    for (Note *n in _notes) {
+        [self wrap:n];
+        double all = n.lines.length;
+        // Long answers type faster, so none takes more than about four seconds.
+        n.shown = _still || !types(n.kind) ? all : MIN(all, n.shown + dt * MAX(70, all / 4));
+        CGFloat h = [self sizeOf:n text:[self typed:n]].height;
+        n.height = _still || n.height == 0 ? h : n.height + (h - n.height) * MIN(1, dt * 18);
+        if (fabs(h - n.height) < 0.5) n.height = h;
+    }
+    _level += (want - _level) * MIN(1, dt * (_mood == MoodListening ? 14 : 5));
+    self.needsDisplay = YES;
+}
+
+static NSBezierPath *drop_path(NSRect r) {
+    CGFloat w = r.size.width, h = r.size.height, rad = w / 2, cx = NSMidX(r), y = NSMinY(r);
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    [p moveToPoint:NSMakePoint(cx, y + h)];
+    [p curveToPoint:NSMakePoint(cx + rad, y + rad) controlPoint1:NSMakePoint(cx + 0.09 * w, y + 0.80 * h) controlPoint2:NSMakePoint(cx + rad, y + rad + 0.55 * rad)];
+    [p appendBezierPathWithArcWithCenter:NSMakePoint(cx, y + rad) radius:rad startAngle:0 endAngle:180 clockwise:YES];
+    [p curveToPoint:NSMakePoint(cx, y + h) controlPoint1:NSMakePoint(cx - rad, y + rad + 0.55 * rad) controlPoint2:NSMakePoint(cx - 0.09 * w, y + 0.80 * h)];
+    [p closePath];
+    return p;
+}
+
+- (void)drawDrop {
+    NSRect r = self.dropRect;
+    double t = _still ? 0 : _phase;
+    if (_mood == MoodThinking || _mood == MoodActing) r = NSOffsetRect(r, 0, 1.6 * sin(t * 2.6));
+    if (_pressed && !_dragged) r = NSInsetRect(r, 1.5, 2);
+    NSBezierPath *shape = drop_path(r);
+
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowColor = rgb(0x2A0008, 0.5);
+    sh.shadowBlurRadius = 9;
+    sh.shadowOffset = NSMakeSize(0, -3);
+    [sh set];
+    [rgb(0x2B060C, 1) setFill];
+    [shape fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [NSGraphicsContext saveGraphicsState];
+    [shape addClip];
+    CGFloat amp = _mood == MoodListening ? 1.4 + 3.2 * _voice : _mood == MoodThinking ? 2.6 : 1.0;
+    if (_level > 0.97) amp *= (1 - _level) / 0.03;
+    for (int layer = 0; layer < 2; layer++) {
+        CGFloat surface = NSMinY(r) + r.size.height * MIN(1.02, _level) + (layer ? 0 : 2.2);
+        NSBezierPath *liquid = [NSBezierPath bezierPath];
+        [liquid moveToPoint:NSMakePoint(NSMinX(r), NSMinY(r))];
+        for (CGFloat x = 0; x <= r.size.width; x += 2) {
+            CGFloat wave = amp * sin(x / r.size.width * 2 * M_PI * 1.15 + t * (layer ? 4.2 : 3.1) + (layer ? 0 : 2));
+            [liquid lineToPoint:NSMakePoint(NSMinX(r) + x, surface + wave)];
+        }
+        [liquid lineToPoint:NSMakePoint(NSMaxX(r), NSMinY(r))];
+        [liquid closePath];
+        if (layer) {
+            [[[NSGradient alloc] initWithStartingColor:rgb(0x8E0719, 1) endingColor:rgb(0xE8203A, 1)] drawInBezierPath:liquid angle:90];
+        } else {
+            [rgb(0x7A0A1A, 1) setFill];
+            [liquid fill];
+        }
+    }
+    // A soft highlight where light would catch the curve.
+    NSBezierPath *shine = [NSBezierPath bezierPath];
+    [shine appendBezierPathWithArcWithCenter:NSMakePoint(NSMidX(r), NSMinY(r) + r.size.width / 2) radius:r.size.width * 0.35 startAngle:152 endAngle:204];
+    shine.lineWidth = 3.6;
+    shine.lineCapStyle = NSLineCapStyleRound;
+    [rgb(0xFFFFFF, 0.5) setStroke];
+    [shine stroke];
+    [NSGraphicsContext restoreGraphicsState];
+
+    // The outline carries state without relying on motion.
+    NSColor *edge = _mood == MoodAsking ? rgb(0xFFC45C, 1) : _mood == MoodListening ? rgb(0xFFFFFF, 0.9) : rgb(0xFFFFFF, 0.22);
+    shape.lineWidth = _mood == MoodAsking || _mood == MoodListening ? 2 : 1;
+    [edge setStroke];
+    [shape stroke];
+}
+
+static NSDictionary *text_style(NSString *kind) {
+    NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+    BOOL wraps = [@[ @"done", @"error", @"ask", @"heard", @"failed" ] containsObject:kind];
+    para.lineBreakMode = wraps ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
+    NSColor *c = [kind isEqual:@"did"] ? rgb(0xE3C3C7, 1) : [kind isEqual:@"failed"] || [kind isEqual:@"error"] ? rgb(0xFFB3A8, 1) : [kind isEqual:@"ask"] ? rgb(0xFFD893, 1) : rgb(0xFFF4F4, 1);
+    NSFontWeight weight = [kind isEqual:@"ask"] ? NSFontWeightSemibold : NSFontWeightRegular;
+    NSFont *f = [NSFont systemFontOfSize:12 weight:weight];
+    if ([kind isEqual:@"heard"]) f = [NSFontManager.sharedFontManager convertFont:f toHaveTrait:NSItalicFontMask];
+    return @{ NSFontAttributeName : f, NSForegroundColorAttributeName : c, NSParagraphStyleAttributeName : para };
+}
+
+static NSString *decorated(Note *n) {
+    if ([n.kind isEqual:@"did"]) return [@"✓  " stringByAppendingString:n.text];
+    if ([n.kind isEqual:@"failed"] || [n.kind isEqual:@"error"]) return [@"!  " stringByAppendingString:n.text];
+    return n.text;
+}
+
+- (void)pill:(NSRect)r fill:(NSColor *)fill {
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:MIN(12, r.size.height / 2) yRadius:MIN(12, r.size.height / 2)];
+    [fill setFill];
+    [p fill];
+    [rgb(0xFFFFFF, 0.14) setStroke];
+    [p stroke];
+}
+
+// Settles every line break before typing starts, so words never jump to the
+// next line halfway through. One-line kinds are cut with an ellipsis instead.
+- (void)wrap:(Note *)n {
+    CGFloat width = MIN(LABEL_MAX, _roomW) - 22;
+    if (n.wrapped == width) return;
+    n.wrapped = width;
+    NSDictionary *style = text_style(n.kind);
+    NSString *s = decorated(n);
+    if ([style[NSParagraphStyleAttributeName] lineBreakMode] != NSLineBreakByWordWrapping) {
+        NSString *cut = s;
+        while (cut.length && [cut sizeWithAttributes:style].width > width) {
+            s = [s substringToIndex:[s rangeOfComposedCharacterSequenceAtIndex:s.length - 1].location];
+            cut = [s stringByAppendingString:@"…"];
+        }
+        n.lines = cut;
+        return;
+    }
+    NSTextStorage *store = [[NSTextStorage alloc] initWithString:s attributes:style];
+    NSLayoutManager *lay = [NSLayoutManager new];
+    NSTextContainer *box = [[NSTextContainer alloc] initWithSize:NSMakeSize(width, 1e6)];
+    box.lineFragmentPadding = 0;
+    [lay addTextContainer:box];
+    [store addLayoutManager:lay];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lay enumerateLineFragmentsForGlyphRange:[lay glyphRangeForTextContainer:box] usingBlock:^(NSRect r, NSRect used, NSTextContainer *c, NSRange g, BOOL *stop) {
+        (void)r; (void)used; (void)c; (void)stop;
+        NSString *line = [s substringWithRange:[lay characterRangeForGlyphRange:g actualGlyphRange:NULL]];
+        [lines addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]];
+    }];
+    // Only an answer taller than the screen is ever shortened.
+    NSUInteger most = (NSUInteger)MAX(3, (_roomH - 60) / 16);
+    if (lines.count > most) {
+        [lines removeObjectsInRange:NSMakeRange(most, lines.count - most)];
+        lines[most - 1] = [lines[most - 1] stringByAppendingString:@"…"];
+    }
+    n.lines = [lines componentsJoinedByString:@"\n"];
+}
+
+- (NSString *)typed:(Note *)n {
+    NSUInteger k = MIN((NSUInteger)n.shown, n.lines.length);
+    if (k == 0 || k == n.lines.length) return k ? n.lines : @"";
+    NSRange last = [n.lines rangeOfComposedCharacterSequenceAtIndex:k - 1]; // never half an emoji
+    return [n.lines substringToIndex:NSMaxRange(last)];
+}
+
+- (BOOL)isAsking:(Note *)n { return [n.kind isEqual:@"ask"] && n == _notes.lastObject && n.shown >= n.lines.length; }
+
+- (NSSize)sizeOf:(Note *)n text:(NSString *)s {
+    NSSize t = [s.length ? s : @" " boundingRectWithSize:NSMakeSize(1e4, 1e5) options:NSStringDrawingUsesLineFragmentOrigin attributes:text_style(n.kind)].size;
+    // The buttons arrive once the question is complete, so they never move.
+    BOOL ask = [self isAsking:n];
+    return NSMakeSize(MAX(ceil(t.width) + 22, ask ? 132 : 30), ceil(t.height) + 11 + (ask ? 32 : 0));
+}
+
+- (BOOL)growing {
+    for (Note *n in _notes) {
+        [self wrap:n];
+        if (n.shown < n.lines.length || n.height != [self sizeOf:n text:n.lines].height) return YES;
+    }
+    return NO;
+}
+
+// The smallest panel that will hold every label once typed. Keeping it tight
+// matters: the panel lies over other apps.
+- (NSSize)fittingPanel {
+    CGFloat w = _typingField ? FIELD_W : 0, h = 0;
+    for (Note *n in _notes) {
+        [self wrap:n];
+        NSSize z = [self sizeOf:n text:n.lines];
+        w = MAX(w, MAX(z.width, 132));
+        h += z.height + 5 + ([n.kind isEqual:@"ask"] ? 32 : 0);
+    }
+    return NSMakeSize(PAD + DROP_W + (w > 0 ? GAP + w + 6 : PAD), MAX(DROP_H + 2 * PAD, PAD + 8 + MIN(h, _roomH) + 6));
+}
+
+- (void)drawNotes {
+    _yesRect = _noRect = NSZeroRect;
+    CGFloat H = self.bounds.size.height;
+    NSRect d = self.dropRect;
+    CGFloat edge = _left ? NSMaxX(d) + GAP : NSMinX(d) - GAP;
+    CGFloat y = _top ? NSMaxY(d) - 8 : NSMinY(d) + 6;
+    NSInteger age = 0;
+    // The newest label sits level with the drop; older ones move away and dim.
+    for (Note *n in _notes.reverseObjectEnumerator) {
+        [self wrap:n];
+        NSString *s = [self typed:n];
+        NSDictionary *style = text_style(n.kind);
+        BOOL typing = n.shown < n.lines.length, ask = _mood == MoodAsking && [self isAsking:n];
+        CGFloat w = [self sizeOf:n text:s].width + (typing ? 6 : 0), h = n.height;
+        if (h <= 0) continue;
+        if (_top ? y - h < 0 : y + h > H) break;
+        NSRect r = NSMakeRect(_left ? edge : edge - w, _top ? y - h : y, w, h);
+        CGFloat alpha = MAX(0.74, 1 - 0.09 * age);
+        CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+        CGContextSaveGState(cg);
+        CGContextSetAlpha(cg, alpha);
+        CGContextBeginTransparencyLayer(cg, NULL);
+        [self pill:r fill:rgb(0x1C0B0E, 0.94)];
+        [NSGraphicsContext saveGraphicsState];
+        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:12 yRadius:12] addClip];
+        CGFloat tall = [self sizeOf:n text:s].height - 11 - ([self isAsking:n] ? 32 : 0);
+        NSRect box = NSMakeRect(NSMinX(r) + 11, NSMaxY(r) - 5.5 - tall, w, tall);
+        [s drawWithRect:box options:NSStringDrawingUsesLineFragmentOrigin attributes:style];
+        if (typing) {
+            NSString *line = [s componentsSeparatedByString:@"\n"].lastObject;
+            [rgb(0xE8203A, 1) setFill];
+            NSRectFill(NSMakeRect(NSMinX(box) + [line sizeWithAttributes:style].width + 1.5, NSMinY(box) + 2, 2, 12));
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        if (ask) {
+            _yesRect = NSMakeRect(NSMinX(r) + 9, NSMinY(r) + 8, 54, 24);
+            _noRect = NSMakeRect(NSMaxX(_yesRect) + 7, NSMinY(r) + 8, 54, 24);
+            [self pill:_yesRect fill:rgb(0xB80F27, 1)];
+            [self pill:_noRect fill:rgb(0x3A2024, 1)];
+            NSDictionary *b = @{ NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], NSForegroundColorAttributeName : NSColor.whiteColor };
+            for (int i = 0; i < 2; i++) {
+                NSString *t = i ? @"No" : @"Yes";
+                NSRect br = i ? _noRect : _yesRect;
+                NSSize ts = [t sizeWithAttributes:b];
+                [t drawAtPoint:NSMakePoint(NSMidX(br) - ts.width / 2, NSMidY(br) - ts.height / 2) withAttributes:b];
+            }
+        }
+        CGContextEndTransparencyLayer(cg);
+        CGContextRestoreGState(cg);
+        y += (_top ? -1 : 1) * (h + 5);
+        age++;
+    }
+}
+
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    [self drawNotes];
+    [self drawDrop];
+}
+
+- (void)mouseDown:(NSEvent *)e {
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    if (NSPointInRect(p, _yesRect)) { if (_onAnswer) _onAnswer(YES); return; }
+    if (NSPointInRect(p, _noRect)) { if (_onAnswer) _onAnswer(NO); return; }
+    if (!NSPointInRect(p, NSInsetRect(self.dropRect, -4, -4))) return;
+    _grab = NSEvent.mouseLocation;
+    _origin = self.window.frame.origin;
+    _pressed = YES;
+    _dragged = NO;
+    self.needsDisplay = YES;
+}
+
+- (void)mouseDragged:(NSEvent *)e {
+    (void)e;
+    if (!_pressed) return;
+    NSPoint m = NSEvent.mouseLocation;
+    if (!_dragged && hypot(m.x - _grab.x, m.y - _grab.y) < 4) return;
+    _dragged = YES;
+    [self.window setFrameOrigin:NSMakePoint(_origin.x + m.x - _grab.x, _origin.y + m.y - _grab.y)];
+}
+
+- (void)mouseUp:(NSEvent *)e {
+    (void)e;
+    if (!_pressed) return;
+    _pressed = NO;
+    self.needsDisplay = YES;
+    if (_dragged) { if (_onMoved) _onMoved(); }
+    else if (_onClick) _onClick();
+}
+
+- (NSMenu *)menuForEvent:(NSEvent *)e {
+    (void)e;
+    return _onMenu ? _onMenu() : nil;
+}
+
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityButtonRole; }
+- (NSString *)accessibilityLabel {
+    NSArray *names = @[ @"idle", @"listening", @"thinking", @"working", @"waiting for your answer", @"done", @"stopped" ];
+    Note *n = _notes.lastObject;
+    return [NSString stringWithFormat:@"Bloodesk, %@%@%@", names[(NSUInteger)_mood], n ? @": " : @"", n ? n.text : @""];
+}
+- (BOOL)accessibilityPerformPress { if (_onClick) _onClick(); return YES; }
+@end
+
+// Never becomes the active app, so the app the person is using stays in front
+// and stays the target. It can still take typing for its own text field.
+@interface DropPanel : NSPanel
+@end
+@implementation DropPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@interface Widget : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
+@end
+
+@implementation Widget {
+    DropPanel *_panel;
+    DropView *_view;
+    NSTimer *_tick;
+    CFTimeInterval _last;
+    AVAudioEngine *_engine;
+    SFSpeechAudioBufferRecognitionRequest *_request;
+    SFSpeechRecognitionTask *_speech;
+    NSString *_heard;
+    CFTimeInterval _heardAt, _quietAt;
+    NSTask *_task;
+    NSFileHandle *_answers;
+    NSMutableData *_line;
+    NSInteger _run;
+    NSTextField *_field;
+    BOOL _stopping, _ended;
+    NSRunningApplication *_target; // the last app in use that is not Bloodesk
+}
+
+static OSStatus on_hotkey(EventHandlerCallRef h, EventRef e, void *me) {
+    (void)h; (void)e;
+    [(__bridge Widget *)me toggle];
+    return noErr;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+    (void)n;
+    _panel = [[DropPanel alloc] initWithContentRect:NSMakeRect(0, 0, 100, 112) styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+    _panel.level = NSStatusWindowLevel;
+    _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+    _panel.opaque = NO;
+    _panel.backgroundColor = NSColor.clearColor;
+    _panel.hasShadow = NO;
+    _panel.hidesOnDeactivate = NO;
+    _panel.becomesKeyOnlyIfNeeded = YES;
+    _panel.title = @"Bloodesk";
+    _view = [[DropView alloc] initWithFrame:NSMakeRect(0, 0, 100, 112)];
+    _view.still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    _panel.contentView = _view;
+    __weak Widget *me = self;
+    _view.onClick = ^{ [me toggle]; };
+    _view.onMoved = ^{ [me settle]; };
+    _view.onAnswer = ^(BOOL yes) { [me answer:yes]; };
+    _view.onMenu = ^{ return [me menu]; };
+
+    NSRect s = NSScreen.mainScreen.visibleFrame;
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"drop"];
+    NSPoint at = saved ? NSPointFromString(saved) : NSMakePoint(NSMaxX(s) - PAD - DROP_W, NSMinY(s) + PAD);
+    [self placeDropAt:at];
+    [_panel orderFrontRegardless];
+
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(activated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    [self yieldFocus];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ [self trace:@"launch"]; });
+
+    EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
+    InstallApplicationEventHandler(on_hotkey, 1, &spec, (__bridge void *)self, NULL);
+    EventHotKeyRef ref;
+    RegisterEventHotKey(kVK_Space, controlKey | optionKey, (EventHotKeyID){ 'BLDK', 1 }, GetApplicationEventTarget(), 0, &ref);
+    [self say:@"think" text:@"Click me and speak, or press ⌃⌥Space"];
+    [self clearAfter:6];
+    // For testing without a microphone: BLOODESK_WIDGET_SAY is treated as heard speech.
+    NSString *test = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"];
+    if (test.length) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start:test]; });
+}
+
+#pragma mark Which app to work in
+
+static BOOL usable(NSRunningApplication *a) {
+    return a && !a.terminated && a.processIdentifier != getpid() && a.activationPolicy == NSApplicationActivationPolicyRegular;
+}
+
+- (void)trace:(NSString *)when {
+    if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_TRACE"]) fprintf(stderr, "%s | target %s | front %s\n", when.UTF8String, self.target.bundleIdentifier.UTF8String, NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.UTF8String);
+}
+
+- (void)activated:(NSNotification *)n {
+    NSRunningApplication *a = n.userInfo[NSWorkspaceApplicationKey];
+    if (usable(a)) _target = a;
+    [self trace:@"switch"];
+}
+
+// The app in front, else the last one used, else the owner of the top window.
+- (NSRunningApplication *)target {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (usable(front)) return _target = front;
+    if (usable(_target)) return _target;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *w in windows) {
+        if ([w[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+        NSRunningApplication *a = [NSRunningApplication runningApplicationWithProcessIdentifier:[w[(__bridge NSString *)kCGWindowOwnerPID] intValue]];
+        if (usable(a)) return _target = a;
+    }
+    return nil;
+}
+
+// Opening Bloodesk makes it the active app. Give the keyboard straight back.
+- (void)yieldFocus {
+    NSRunningApplication *a = self.target;
+    if (a && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == getpid()) {
+        [NSApp yieldActivationToApplication:a];
+        [a activateFromApplication:NSRunningApplication.currentApplication options:0];
+    }
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self yieldFocus]; });
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    (void)app; (void)visible;
+    [_panel orderFrontRegardless];
+    [self yieldFocus];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ [self trace:@"reopen"]; });
+    return NO;
+}
+
+#pragma mark Placement
+
+// Puts the drop at a screen point, keeps it on screen, and lays the labels out
+// towards the middle so they are never cut off.
+- (void)placeDropAt:(NSPoint)p {
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *s in NSScreen.screens) if (NSPointInRect(p, s.frame)) screen = s;
+    NSRect v = screen.visibleFrame;
+    p.x = MIN(MAX(p.x, NSMinX(v) + 6), NSMaxX(v) - DROP_W - 6);
+    p.y = MIN(MAX(p.y, NSMinY(v) + 6), NSMaxY(v) - DROP_H - 6);
+    _view.left = p.x + DROP_W / 2 < NSMidX(v);
+    _view.top = p.y + DROP_H / 2 > NSMidY(v);
+    _view.roomW = (_view.left ? NSMaxX(v) - p.x - DROP_W : p.x - NSMinX(v)) - GAP - 12;
+    _view.roomH = (_view.top ? p.y + DROP_H - NSMinY(v) : NSMaxY(v) - p.y) - 24;
+    [self fitWithDropAt:p];
+}
+
+// Resizes the panel around its labels while the drop stays where it is.
+- (void)fitWithDropAt:(NSPoint)p {
+    NSSize z = _view.fittingPanel;
+    CGFloat x = _view.left ? PAD : z.width - PAD - DROP_W, y = _view.top ? z.height - PAD - DROP_H : PAD;
+    [_panel setFrame:NSMakeRect(p.x - x, p.y - y, z.width, z.height) display:NO];
+    _view.needsDisplay = YES;
+}
+
+- (NSPoint)dropPoint {
+    NSPoint o = _panel.frame.origin, d = _view.dropRect.origin;
+    return NSMakePoint(o.x + d.x, o.y + d.y);
+}
+
+- (void)settle {
+    NSPoint p = NSMakePoint(_panel.frame.origin.x + _view.dropRect.origin.x, _panel.frame.origin.y + _view.dropRect.origin.y);
+    [self placeDropAt:p];
+    p = NSMakePoint(_panel.frame.origin.x + _view.dropRect.origin.x, _panel.frame.origin.y + _view.dropRect.origin.y);
+    [NSUserDefaults.standardUserDefaults setObject:NSStringFromPoint(p) forKey:@"drop"];
+}
+
+- (void)setMood:(Mood)m {
+    _view.mood = m;
+    // Draws only while something is moving, so an idle drop costs nothing.
+    if (!_tick) {
+        _last = CACurrentMediaTime();
+        _tick = [NSTimer timerWithTimeInterval:1.0 / 30 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_tick forMode:NSRunLoopCommonModes];
+    }
+    NSAccessibilityPostNotification(_view, NSAccessibilityTitleChangedNotification);
+}
+
+- (void)tick {
+    CFTimeInterval now = CACurrentMediaTime();
+    [_view step:now - _last];
+    _last = now;
+    if (_view.mood == MoodListening) {
+        if (_heard.length ? now - _heardAt > 1.3 : now - _quietAt > 8) [self finishListening];
+        return;
+    }
+    BOOL moving = _view.mood == MoodThinking || _view.mood == MoodActing;
+    if (!moving && !_view.growing && fabs(_view.level - (_view.mood == MoodFailed ? 0.16 : 1)) < 0.005) {
+        [_tick invalidate];
+        _tick = nil;
+    }
+}
+
+- (void)say:(NSString *)kind text:(NSString *)text {
+    NSPoint p = self.dropPoint;
+    [_view note:kind text:text];
+    [self fitWithDropAt:p];
+}
+
+- (void)clearNotes {
+    NSPoint p = self.dropPoint;
+    [_view.notes removeAllObjects];
+    [self fitWithDropAt:p];
+}
+
+- (void)clearAfter:(double)seconds {
+    NSInteger run = ++_run;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (run != self->_run) return;
+        // Not while the person is still reading with the pointer on it.
+        if (NSPointInRect(NSEvent.mouseLocation, self->_panel.frame)) { [self clearAfter:1.5]; return; }
+        [self clearNotes];
+        [self setMood:MoodIdle];
+    });
+}
+
+- (void)endWith:(NSString *)kind text:(NSString *)text {
+    [self say:kind text:text];
+    [self setMood:[kind isEqual:@"done"] ? MoodDone : MoodFailed];
+    [self clearAfter:5 + MIN(4, text.length / 70.0) + text.length * 0.07];
+}
+
+- (void)toggle {
+    if (_task) { [self stop]; return; }
+    if (_view.mood == MoodListening) { [self finishListening]; return; }
+    [self listen];
+}
+
+#pragma mark Listening
+
+- (void)listen {
+    [self hideField];
+    if (!NSBundle.mainBundle.infoDictionary[@"NSSpeechRecognitionUsageDescription"]) {
+        [self endWith:@"error" text:@"Listening needs Bloodesk.app. Right-click to type instead."];
+        return;
+    }
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus s) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL mic) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (s == SFSpeechRecognizerAuthorizationStatusAuthorized && mic) [self openMicrophone];
+                else [self endWith:@"error" text:@"Allow Microphone and Speech Recognition for Bloodesk in System Settings, or right-click to type."];
+            });
+        }];
+    }];
+}
+
+static BOOL hears(NSString *locale) {
+    return [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:locale]].supportsOnDeviceRecognition;
+}
+
+// A menu choice names a language, not a country: use the variant this Mac can
+// recognise by itself, trying the person's own regions first.
+- (NSString *)language {
+    NSArray<NSString *> *mine = NSLocale.preferredLanguages;
+    NSString *pick = [NSUserDefaults.standardUserDefaults stringForKey:@"language"];
+    if (!pick) return mine.firstObject ?: @"en-US";
+    NSString *base = [pick componentsSeparatedByString:@"-"].firstObject;
+    NSArray *usual = [base isEqual:@"es"] ? @[ @"es-MX", @"es-ES", @"es-US" ] : @[ @"en-US", @"en-GB" ];
+    for (NSString *l in [mine arrayByAddingObjectsFromArray:usual])
+        if ([[l componentsSeparatedByString:@"-"].firstObject isEqual:base] && hears(l)) return l;
+    return usual.firstObject;
+}
+
+// Why recognition failed, in words the person can act on. Nil means silence.
+static NSString *speech_problem(NSError *e) {
+    if (!e || ([e.domain isEqual:@"kAFAssistantErrorDomain"] && e.code == 1110)) return nil;
+    if ([e.domain isEqual:@"kLSRErrorDomain"] && e.code == 201) return @"Dictation is off. Turn it on in System Settings > Keyboard.";
+    return [NSString stringWithFormat:@"Speech recognition failed: %@ (%@ %ld)", e.localizedDescription, e.domain, (long)e.code];
+}
+
+- (void)openMicrophone {
+    if (_engine || _task) return;
+    SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:self.language]];
+    // Speech stays on this Mac. If that is not possible, do not quietly send it away.
+    if (!rec.available || !rec.supportsOnDeviceRecognition) {
+        [self endWith:@"error" text:[NSString stringWithFormat:@"On-device speech is not ready for %@. Turn on Dictation for it, or right-click to choose another language.", self.language]];
+        return;
+    }
+    _engine = [AVAudioEngine new];
+    AVAudioInputNode *mic = _engine.inputNode;
+    AVAudioFormat *fmt = [mic outputFormatForBus:0];
+    if (fmt.sampleRate <= 0 || fmt.channelCount == 0) {
+        _engine = nil;
+        [self endWith:@"error" text:@"No microphone found."];
+        return;
+    }
+    SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
+    req.requiresOnDeviceRecognition = YES;
+    req.shouldReportPartialResults = YES;
+    _request = req;
+    __weak Widget *me = self;
+    [mic installTapOnBus:0 bufferSize:1024 format:fmt block:^(AVAudioPCMBuffer *b, AVAudioTime *when) {
+        (void)when;
+        [req appendAudioPCMBuffer:b];
+        float *x = b.floatChannelData ? b.floatChannelData[0] : NULL, sum = 0;
+        for (AVAudioFrameCount i = 0; x && i < b.frameLength; i++) sum += x[i] * x[i];
+        float db = 20 * log10f(sqrtf(sum / MAX(1u, b.frameLength)) + 1e-6f);
+        CGFloat v = MIN(1, MAX(0, (db + 50) / 38));
+        dispatch_async(dispatch_get_main_queue(), ^{ [me voice:v]; });
+    }];
+    NSError *err = nil;
+    [_engine prepare];
+    if (![_engine startAndReturnError:&err]) {
+        [self closeMicrophone];
+        [self endWith:@"error" text:@"The microphone could not start."];
+        return;
+    }
+    _heard = nil;
+    _run++;
+    [self clearNotes];
+    _quietAt = _heardAt = CACurrentMediaTime();
+    [self say:@"heard" text:@"Listening…"];
+    [self setMood:MoodListening];
+    _speech = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *e) {
+        NSString *text = r.bestTranscription.formattedString;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [me heard:text from:req];
+            if (e) [me speechFailed:e from:req];
+        });
+    }];
+}
+
+- (void)voice:(CGFloat)v {
+    if (_view.mood == MoodListening) _view.voice += (v - _view.voice) * 0.5;
+}
+
+- (void)heard:(NSString *)text from:(SFSpeechAudioBufferRecognitionRequest *)req {
+    if (req != _request || !text.length || [text isEqual:_heard]) return;
+    _heard = text;
+    _heardAt = CACurrentMediaTime();
+    [self say:@"heard" text:text];
+}
+
+// Words already heard still count, so a late error does not discard them.
+- (void)speechFailed:(NSError *)e from:(SFSpeechAudioBufferRecognitionRequest *)req {
+    if (req != _request || _heard.length) return;
+    NSString *why = speech_problem(e);
+    if (!why) return;
+    [self closeMicrophone];
+    [self endWith:@"error" text:why];
+}
+
+- (void)closeMicrophone {
+    if (_engine) {
+        [_engine.inputNode removeTapOnBus:0];
+        [_engine stop];
+    }
+    [_request endAudio];
+    [_speech cancel];
+    _engine = nil;
+    _request = nil;
+    _speech = nil;
+    _view.voice = 0;
+}
+
+- (void)finishListening {
+    NSString *text = _heard;
+    [self closeMicrophone];
+    if (text.length) [self start:text];
+    else [self endWith:@"error" text:@"I did not hear anything."];
+}
+
+#pragma mark Running a request
+
+- (void)start:(NSString *)text {
+    if (_task) return;
+    NSRunningApplication *front = self.target;
+    _run++;
+    [self clearNotes];
+    [self say:@"heard" text:text];
+    if (!front) { [self endWith:@"error" text:@"Open the app you want to use first."]; return; }
+    if (!AXIsProcessTrusted()) {
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES });
+        [self endWith:@"error" text:@"Turn on Accessibility for Bloodesk in System Settings, then ask again."];
+        return;
+    }
+    // Seeing the app is optional, so ask once per build and carry on without it.
+    if (!CGPreflightScreenCaptureAccess()) {
+        NSString *build = [[NSFileManager.defaultManager attributesOfItemAtPath:NSBundle.mainBundle.executablePath error:nil].fileModificationDate description] ?: @"";
+        if (![[NSUserDefaults.standardUserDefaults stringForKey:@"askedToSee"] isEqual:build]) {
+            [NSUserDefaults.standardUserDefaults setObject:build forKey:@"askedToSee"];
+            CGRequestScreenCaptureAccess();
+            [self endWith:@"error" text:@"Allow Screen Recording for Bloodesk so it can see this app, then ask again. Without it, Bloodesk uses labels only."];
+            return;
+        }
+    }
+    char path[4096];
+    uint32_t cap = sizeof path;
+    if (_NSGetExecutablePath(path, &cap) != 0) return;
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@(path)];
+    t.arguments = @[ @"--events", @"--pid", @(front.processIdentifier).stringValue, @"do", text ];
+    // Apps opened from Finder get a bare PATH, which would hide `claude`.
+    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+    env[@"PATH"] = [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:%@/.local/bin:%@", NSHomeDirectory(), env[@"PATH"] ?: @"/usr/bin:/bin"];
+    t.environment = env;
+    NSPipe *out = [NSPipe pipe], *in = [NSPipe pipe];
+    t.standardOutput = out;
+    t.standardInput = in;
+    t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    _answers = in.fileHandleForWriting;
+    _line = [NSMutableData data];
+    _stopping = _ended = NO;
+    __weak Widget *me = self;
+    out.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
+        NSData *d = h.availableData;
+        if (!d.length) h.readabilityHandler = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ d.length ? [me read:d from:t] : [me closed:t]; });
+    };
+    NSError *err = nil;
+    if (![t launchAndReturnError:&err]) { [self endWith:@"error" text:@"Bloodesk could not start."]; return; }
+    _task = t;
+    [self setMood:MoodThinking];
+}
+
+- (void)read:(NSData *)d from:(NSTask *)t {
+    if (t != _task) return;
+    [_line appendData:d];
+    for (;;) {
+        NSRange nl = [_line rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, _line.length)];
+        if (nl.location == NSNotFound) return;
+        NSString *s = [[NSString alloc] initWithData:[_line subdataWithRange:NSMakeRange(0, nl.location)] encoding:NSUTF8StringEncoding];
+        [_line replaceBytesInRange:NSMakeRange(0, nl.location + 1) withBytes:NULL length:0];
+        NSRange tab = [s rangeOfString:@"\t"];
+        if (s && tab.location != NSNotFound) [self event:[s substringToIndex:tab.location] text:[s substringFromIndex:tab.location + 1]];
+    }
+}
+
+- (void)event:(NSString *)kind text:(NSString *)text {
+    if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", kind.UTF8String, text.UTF8String);
+    if ([kind isEqual:@"time"]) return;
+    if ([kind isEqual:@"done"] || [kind isEqual:@"error"]) {
+        _ended = YES;
+        [self endWith:kind text:text];
+        return;
+    }
+    [self say:kind text:text];
+    [self setMood:[kind isEqual:@"think"] ? MoodThinking : [kind isEqual:@"ask"] ? MoodAsking : MoodActing];
+}
+
+- (void)closed:(NSTask *)t {
+    if (t != _task) return;
+    _task = nil;
+    _answers = nil;
+    if (!_ended) [self endWith:@"error" text:_stopping ? @"Stopped." : @"Bloodesk ended unexpectedly."];
+}
+
+- (void)answer:(BOOL)yes {
+    if (_view.mood != MoodAsking) return;
+    [_answers writeData:[yes ? @"y\n" : @"n\n" dataUsingEncoding:NSUTF8StringEncoding] error:nil];
+    [_view.notes removeLastObject];
+    [self say:@"why" text:yes ? @"You said yes" : @"You said no"];
+    [self setMood:MoodActing];
+}
+
+- (void)stop {
+    _stopping = YES;
+    [_task terminate];
+}
+
+#pragma mark Typing and menu
+
+- (void)showField {
+    if (_task || _engine) return;
+    [self clearNotes];
+    _run++;
+    [self hideField];
+    NSPoint at = self.dropPoint;
+    _view.typingField = YES;
+    [self fitWithDropAt:at];
+    NSRect d = _view.dropRect;
+    CGFloat w = FIELD_W;
+    _field = [[NSTextField alloc] initWithFrame:NSMakeRect(_view.left ? NSMaxX(d) + 12 : NSMinX(d) - 12 - w, NSMidY(d) - 14, w, 26)];
+    _field.placeholderString = @"What should I do?";
+    _field.bezelStyle = NSTextFieldRoundedBezel;
+    _field.font = [NSFont systemFontOfSize:13];
+    _field.delegate = self;
+    _field.target = self;
+    _field.action = @selector(typed);
+    [_view addSubview:_field];
+    [_panel makeKeyAndOrderFront:nil];
+    [_panel makeFirstResponder:_field];
+    _view.needsDisplay = YES;
+}
+
+- (void)hideField {
+    [_field removeFromSuperview];
+    _field = nil;
+    if (_view.typingField) {
+        NSPoint at = self.dropPoint;
+        _view.typingField = NO;
+        [self fitWithDropAt:at];
+    }
+    [_panel resignKeyWindow];
+}
+
+- (void)typed {
+    NSString *t = [_field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!_field || !t.length) return;
+    [self hideField];
+    [self start:t];
+}
+
+- (BOOL)control:(NSControl *)c textView:(NSTextView *)v doCommandBySelector:(SEL)s {
+    (void)c; (void)v;
+    if (s != @selector(cancelOperation:)) return NO;
+    [self hideField];
+    return YES;
+}
+
+- (void)pickLanguage:(NSMenuItem *)i {
+    if (i.representedObject) [NSUserDefaults.standardUserDefaults setObject:i.representedObject forKey:@"language"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"language"];
+}
+
+- (NSMenu *)menu {
+    NSMenu *m = [NSMenu new];
+    m.autoenablesItems = NO;
+    NSMenuItem *i = [m addItemWithTitle:_task ? @"Stop" : @"Listen" action:@selector(toggle) keyEquivalent:@""];
+    i.target = self;
+    i = [m addItemWithTitle:@"Type a Request…" action:@selector(showField) keyEquivalent:@""];
+    i.target = self;
+    i.enabled = !_task && !_engine;
+    NSMenu *lang = [NSMenu new];
+    NSString *now = [NSUserDefaults.standardUserDefaults stringForKey:@"language"];
+    for (NSArray *l in @[ @[ @"Same as Mac" ], @[ @"English", @"en" ], @[ @"Español", @"es" ] ]) {
+        NSMenuItem *li = [lang addItemWithTitle:l[0] action:@selector(pickLanguage:) keyEquivalent:@""];
+        li.target = self;
+        li.representedObject = l.count > 1 ? l[1] : nil;
+        li.state = (l.count > 1 ? [now hasPrefix:l[1]] : now == nil) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [m addItemWithTitle:@"Listen In" action:nil keyEquivalent:@""].submenu = lang;
+    [m addItem:NSMenuItem.separatorItem];
+    i = [m addItemWithTitle:@"Quit Bloodesk" action:@selector(terminate:) keyEquivalent:@""];
+    i.target = NSApp;
+    return m;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)n {
+    (void)n;
+    [self closeMicrophone];
+    [_task terminate];
+}
+@end
+
+int32_t bloodesk_in_bundle(void) { return [NSBundle.mainBundle.bundlePath hasSuffix:@".app"] ? 1 : 0; }
+
+int32_t bloodesk_widget_run(void) {
+    if (!NSThread.isMainThread) return -1;
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        app.activationPolicy = NSApplicationActivationPolicyAccessory;
+        static Widget *w;
+        w = [Widget new];
+        app.delegate = w;
+        [app run];
+    }
+    return 0;
+}
+
+// Draws a view over a half light, half dark backdrop.
+static NSBitmapImageRep *draw_shot(DropView *v, NSSize canvas, CGFloat scale) {
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)(canvas.width * scale) pixelsHigh:(NSInteger)(canvas.height * scale) bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    rep.size = canvas;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    [rgb(0xF3F1EE, 1) setFill];
+    NSRectFill(NSMakeRect(0, 0, canvas.width, canvas.height));
+    [rgb(0x23262B, 1) setFill];
+    NSRectFill(NSMakeRect(0, 0, canvas.width, canvas.height / 2));
+    [v drawRect:v.bounds];
+    [NSGraphicsContext restoreGraphicsState];
+    return rep;
+}
+
+#define LONG_ANSWER @"The picture shows a small harbour at dusk. Four fishing boats, two red and two blue, are tied to a wooden pier, and their lamps are already lit. Behind them a row of white houses climbs a green hill, with a stone lighthouse at the top. The sky fades from orange near the water to deep violet, and the whole scene is reflected in the calm sea. A person in a yellow raincoat is walking a dog along the pier."
+
+// Draws each state to a PNG, and one whole request to typing.gif.
+int32_t bloodesk_widget_shots(const uint8_t *dir, size_t len) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSString *d = [[NSString alloc] initWithBytes:dir length:len encoding:NSUTF8StringEncoding];
+        NSArray *said = @[ @"heard", @"Write a haiku about wind and make it bold" ];
+        NSArray *states = @[
+            @[ @"idle", @(MoodIdle), @[] ],
+            @[ @"listening", @(MoodListening), @[ said ] ],
+            @[ @"thinking", @(MoodThinking), @[ said, @[ @"think", @"Thinking" ] ] ],
+            @[ @"acting", @(MoodActing), @[ @[ @"why", @"Put the cursor in the page" ], @[ @"did", @"clicked \"Untitled\"" ], @[ @"why", @"Select everything to format it" ], @[ @"did", @"pressed cmd+a" ], @[ @"why", @"Make the poem bold" ] ] ],
+            @[ @"asking", @(MoodAsking), @[ @[ @"why", @"The message is ready" ], @[ @"ask", @"Press \"Send\"?" ] ] ],
+            @[ @"done", @(MoodDone), @[ @[ @"did", @"pressed \"Bold\"" ], @[ @"done", @"Your haiku is on the page, all in bold." ] ] ],
+            @[ @"failed", @(MoodFailed), @[ @[ @"did", @"pressed \"Bold\"" ], @[ @"error", @"You took over, so Bloodesk stopped." ] ] ],
+            @[ @"topleft", @(MoodActing), @[ @[ @"did", @"pressed cmd+a" ], @[ @"why", @"Make the poem bold" ] ] ],
+            @[ @"long", @(MoodDone), @[ @[ @"heard", @"Describe what is in the picture" ], @[ @"done", LONG_ANSWER ] ] ],
+            @[ @"longtopleft", @(MoodDone), @[ @[ @"heard", @"Describe what is in the picture" ], @[ @"done", LONG_ANSWER ] ] ],
+            @[ @"typing", @(MoodDone), @[ @[ @"heard", @"Describe what is in the picture" ], @[ @"done", LONG_ANSWER ] ] ],
+            @[ @"narrow", @(MoodAsking), @[ @[ @"did", @"clicked \"A label that is far too long for the room there is\"" ], @[ @"ask", @"Type this into \"Message\"? Hello Ana, the report is ready 🙂 and I will bring it tomorrow." ] ] ],
+        ];
+        for (NSArray *s in states) {
+            DropView *v = [[DropView alloc] initWithFrame:NSZeroRect];
+            v.mood = [s[1] integerValue];
+            v.voice = 0.5;
+            v.left = v.top = [s[0] hasSuffix:@"topleft"];
+            if ([s[0] isEqual:@"narrow"]) v.roomW = 200;
+            for (NSArray *n in s[2]) [v note:n[0] text:n[1]];
+            for (int i = 0; i < ([s[0] isEqual:@"typing"] ? 48 : 200); i++) [v step:1 / 30.0];
+            v.frameSize = v.fittingPanel;
+            NSBitmapImageRep *rep = draw_shot(v, v.bounds.size, 2);
+            NSString *f = [d stringByAppendingPathComponent:[s[0] stringByAppendingString:@".png"]];
+            if (![[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:f atomically:YES]) return -1;
+        }
+
+        // One request from start to finish, at 15 frames a second.
+        NSArray *script = @[
+            @[ @0.0, @(MoodListening), @"heard", @"Listening…" ], @[ @0.8, @(MoodListening), @"heard", @"Describe" ], @[ @1.2, @(MoodListening), @"heard", @"Describe what is in" ],
+            @[ @1.6, @(MoodListening), @"heard", @"Describe what is in the picture" ], @[ @2.6, @(MoodThinking), @"think", @"Thinking" ], @[ @4.0, @(MoodDone), @"done", LONG_ANSWER ],
+        ];
+        DropView *v = [[DropView alloc] initWithFrame:NSMakeRect(0, 0, 580, 260)];
+        NSURL *gif = [NSURL fileURLWithPath:[d stringByAppendingPathComponent:@"typing.gif"]];
+        const int fps = 15, frames = 11 * fps;
+        CGImageDestinationRef out = CGImageDestinationCreateWithURL((__bridge CFURLRef)gif, CFSTR("com.compuserve.gif"), frames, NULL);
+        if (!out) return -1;
+        NSString *key = (__bridge NSString *)kCGImagePropertyGIFDictionary;
+        CGImageDestinationSetProperties(out, (__bridge CFDictionaryRef) @{ key : @{ (__bridge NSString *)kCGImagePropertyGIFLoopCount : @0 } });
+        NSUInteger next = 0;
+        for (int i = 0; i < frames; i++) {
+            @autoreleasepool {
+                double t = (double)i / fps;
+                while (next < script.count && [script[next][0] doubleValue] <= t) {
+                    v.mood = [script[next][1] integerValue];
+                    [v note:script[next][2] text:script[next][3]];
+                    next++;
+                }
+                v.voice = v.mood == MoodListening ? 0.45 + 0.4 * sin(t * 9) * sin(t * 3.1) : 0;
+                [v step:1.0 / fps];
+                CGImageDestinationAddImage(out, draw_shot(v, v.bounds.size, 1.5).CGImage, (__bridge CFDictionaryRef) @{ key : @{ (__bridge NSString *)kCGImagePropertyGIFDelayTime : @(1.0 / fps) } });
+            }
+        }
+        BOOL ok = CGImageDestinationFinalize(out);
+        CFRelease(out);
+        if (!ok) return -1;
+    }
+    return 0;
+}

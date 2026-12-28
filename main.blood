@@ -1,0 +1,495 @@
+namespace bloodesk
+
+pub extern service Native {
+    fn now_ns() -> u64 = "bloodesk_now_ns";
+    fn permissions() -> i32 = "bloodesk_permissions";
+    fn snapshot(pid: i32, mut out: [u8]) -> i64 = "bloodesk_snapshot";
+    fn press(id: i64) -> i32 = "bloodesk_press";
+    fn focus(id: i64) -> i32 = "bloodesk_focus";
+    fn click(pid: i32, x: i64, y: i64) -> i32 = "bloodesk_click";
+    fn type_text(pid: i32, text: [u8]) -> i32 = "bloodesk_type";
+    fn key(pid: i32, code: i32, flags: u64) -> i32 = "bloodesk_key";
+    fn user_idle_ms() -> i64 = "bloodesk_user_idle_ms";
+    fn watch_person() -> i32 = "bloodesk_watch_person";
+    fn request_access() -> i32 = "bloodesk_request_access";
+    fn set_events(on: i32) = "bloodesk_set_events";
+    fn events() -> i32 = "bloodesk_events";
+    fn report(kind: [u8], text: [u8]) = "bloodesk_report";
+    fn widget() -> i32 = "bloodesk_widget_run";
+    fn widget_shots(dir: [u8]) -> i32 = "bloodesk_widget_shots";
+    fn in_bundle() -> i32 = "bloodesk_in_bundle";
+    fn note_answer() = "bloodesk_note_answer";
+    fn answered_ns() -> u64 = "bloodesk_answered_ns";
+    fn secure_input() -> i32 = "bloodesk_secure_input";
+    fn front() -> i32 = "bloodesk_front";
+    fn bring_front(pid: i32) -> i32 = "bloodesk_bring_front";
+    fn pid_of(name: [u8]) -> i32 = "bloodesk_pid_of";
+    fn sleep_ms(ms: i64) = "bloodesk_sleep_ms";
+    fn eyes_start(pid: i32) -> i32 = "bloodesk_eyes_start";
+    fn eyes_stop() = "bloodesk_eyes_stop";
+    fn eyes_settle(max_ms: i64) = "bloodesk_eyes_settle";
+    fn eyes_frames(mut out: [u8]) -> i64 = "bloodesk_eyes_frames";
+    fn eyes_check(x: i64, y: i64) -> i32 = "bloodesk_eyes_check";
+    fn eyes_x(x: i64) -> i64 = "bloodesk_eyes_x";
+    fn eyes_y(y: i64) -> i64 = "bloodesk_eyes_y";
+    fn eyes_load(path: [u8]) -> i32 = "bloodesk_eyes_load";
+}
+
+pub struct Trouble { pub message: str }
+
+/// Tells the person, on whichever surface they are using, what is happening.
+priv fn report(kind: str, text: str) needs { Native } {
+    let k = std.bytes.of_str(kind)
+    let t = std.bytes.of_str(text)
+    Native.report(k, t)
+}
+
+const NEEDS_ACCESS: str = "Bloodesk needs Accessibility access: System Settings > Privacy & Security > Accessibility."
+
+const SNAPSHOT_BYTES: u64 = 1_048_576
+
+priv fn look(pid: i32) -> Vec<bloodesk.screen.Element> needs { Native } fails { Trouble } {
+    let raw: Vec<u8> = Vec.filled<u8>(SNAPSHOT_BYTES, 0)
+    let n = Native.snapshot(pid, mut raw)
+    if n == -1 { fail Trouble { message: NEEDS_ACCESS.clone() } }
+    if n < 0 { fail Trouble { message: "No app is in front." } }
+    let text = std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) catch { _ => fail Trouble { message: "The screen contained unreadable text." } }
+    bloodesk.screen.parse(text) catch { bloodesk.screen.BadRecord { line } => fail Trouble { message: "Bad screen record: $line" } }
+}
+
+priv fn done(code: i32, what: str) -> str fails { Trouble } {
+    if code != 0 { fail Trouble { message: "macOS refused: $what" } }
+    what.clone()
+}
+
+/// Input events go to whatever is in front, so make sure that is the right app.
+priv fn front(pid: i32) needs { Native } fails { Trouble } {
+    if Native.permissions() & 1 == 0 { fail Trouble { message: NEEDS_ACCESS.clone() } }
+    if Native.bring_front(pid) != 0 { fail Trouble { message: "Could not bring the app to the front." } }
+}
+
+/// Puts a question to the person. Anything but y or yes is a no.
+priv fn confirmed(question: str, yes: bool) -> bool needs { Native, std.sys.Stdio } {
+    if yes { return true }
+    report("ask", if Native.events() != 0 { question.clone() } else { "$question [y/N]" })
+    let line = std.bytes.Bytes.with_capacity(64)
+    let n = std.sys.Stdio.read_in(mut line) ?? 0
+    Native.note_answer()
+    if n == 0 { return false }
+    let answer = bloodesk.command.lower((line.to_str() ?? "").trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn press_element(e: bloodesk.screen.Element, pid: i32, yes: bool, risky: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+    let name = e.label.clone()
+    if !e.enabled { fail Trouble { message: "\"$name\" is disabled." } }
+    if (risky || bloodesk.gate.click(name) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press \"$name\"?", yes) {
+        fail Trouble { message: "The person declined pressing \"$name\"." }
+    }
+    if Native.press(e.id) == 0 { return "pressed \"$name\"" }
+    front(pid)?
+    let code = Native.click(pid, e.center_x(), e.center_y())
+    if code == -3 { fail Trouble { message: "\"$name\" is covered by another app, so Bloodesk did not click." } }
+    done(code, "clicked \"$name\"")?
+}
+
+priv fn type_into_focus(text: str, pid: i32) -> str needs { Native } fails { Trouble } {
+    front(pid)?
+    if Native.secure_input() != 0 { fail Trouble { message: "A password field is active. Bloodesk does not type there." } }
+    let bytes = std.bytes.of_str(text)
+    match Native.type_text(pid, bytes) {
+        0 => "typed ${text.len()} bytes",
+        1 => fail Trouble { message: "Sent the text, but could not see it arrive. Check before trying again." },
+        -2 => fail Trouble { message: "Nothing in the app is ready for typing." },
+        -3 => fail Trouble { message: "Bloodesk does not type into password fields." },
+        _ => fail Trouble { message: NEEDS_ACCESS.clone() },
+    }
+}
+
+priv fn press_key(name: str, pid: i32) -> str needs { Native } fails { Trouble } {
+    let .Some(chord) = bloodesk.keys.parse(name) else { fail Trouble { message: "Unknown key \"$name\"." } }
+    front(pid)?
+    let said = done(Native.key(pid, chord.code, chord.flags), "pressed $name")?
+    // Keys wait in the app's queue but a press does not, so without this pause
+    // "select all" then "bold" can happen in the wrong order.
+    Native.sleep_ms(60)
+    said
+}
+
+/// Runs one request against an app. `yes` is the person's own go-ahead for risky presses.
+priv fn act(request: str, wanted: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
+    // Fixed once: if focus moves later, the request still belongs to the same app.
+    let pid = if wanted == 0 { Native.front() } else { wanted }
+    if pid <= 0 { fail Trouble { message: "No app is in front." } }
+    front(pid)?
+    match bloodesk.command.parse(request) {
+        .Click(label) => {
+            let els = look(pid)?
+            match bloodesk.target.find(els, label) {
+                .Missing => fail Trouble { message: "Nothing on screen matches \"$label\"." },
+                .Ambiguous(n) => fail Trouble { message: "$n things match \"$label\". Be more specific." },
+                .Found(i) => press_element(els[i], pid, yes, false)?,
+            }
+        }
+        .Type(text) => type_into_focus(text, pid)?,
+        .Press(name) => press_key(name, pid)?,
+        .Plan(goal) => plan(goal, pid, yes)?,
+    }
+}
+
+const MAX_TURNS: u64 = 25
+
+const PICTURE_BYTES: u64 = 8_388_608
+
+/// What the app looks like now and what happened since the last look, ready to
+/// send. Empty without Screen Recording access: labels alone still work.
+priv fn pictures() -> std.bytes.Bytes needs { Native } {
+    let raw: Vec<u8> = Vec.filled<u8>(PICTURE_BYTES, 0)
+    let n = Native.eyes_frames(mut raw)
+    let out = std.bytes.Bytes.new()
+    if n > 0 { out.push_bytes(raw.view_of()[0..n.to_u64()]) }
+    out
+}
+
+/// Clicks something Claude can see but macOS does not list. Claude's own name
+/// for it and the label of whatever macOS has there must both pass the gate.
+priv fn click_point(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+    let name = a.text.clone()
+    if Native.eyes_check(a.x, a.y) == -1 { fail Trouble { message: "That point is not on the picture." } }
+    let x = Native.eyes_x(a.x)
+    let y = Native.eyes_y(a.y)
+    let under = bloodesk.target.at(els, x, y)
+    let risky = a.risky || bloodesk.gate.click(name) == bloodesk.gate.Verdict.Confirm || bloodesk.gate.click(under) == bloodesk.gate.Verdict.Confirm
+    if risky && !confirmed("Click \"$name\"?", yes) { fail Trouble { message: "The person declined clicking \"$name\"." } }
+    front(pid)?
+    // Checked last, because answering a question takes time.
+    if Native.eyes_check(a.x, a.y) != 0 { fail Trouble { message: "The screen changed where \"$name\" was, so Bloodesk did not click. Look again." } }
+    let code = Native.click(pid, x, y)
+    if code == -3 { fail Trouble { message: "\"$name\" is covered by another app, so Bloodesk did not click." } }
+    done(code, "clicked \"$name\"")?
+}
+
+priv fn run_action(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+    if a.tool == "press_key" {
+        if (a.risky || bloodesk.gate.key(a.text) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press ${a.text}?", yes) {
+            fail Trouble { message: "The person declined pressing ${a.text}." }
+        }
+        return press_key(a.text, pid)?
+    }
+    if a.tool == "click_at" { return click_point(a, els, pid, yes)? }
+    if a.tool == "type_text" && a.id < 0 {
+        if (a.risky || bloodesk.gate.typing(false, a.text) == bloodesk.gate.Verdict.Confirm) && !confirmed("Type this?\n${a.text}\n", yes) { fail Trouble { message: "The person declined typing that." } }
+        return type_into_focus(a.text, pid)?
+    }
+    if a.id.to_u64() >= els.len() { fail Trouble { message: "No element has that id." } }
+    let e = els[a.id.to_u64()].clone()
+    if a.tool == "click" { return press_element(e, pid, yes, a.risky)? }
+    let verdict = bloodesk.gate.typing(e.secure, a.text)
+    if verdict == bloodesk.gate.Verdict.Refuse { fail Trouble { message: "Bloodesk does not type into password fields." } }
+    if (a.risky || verdict == bloodesk.gate.Verdict.Confirm) && !confirmed("Type this into \"${e.label}\"?\n${a.text}\n", yes) { fail Trouble { message: "The person declined typing that." } }
+    if Native.focus(e.id) != 0 { fail Trouble { message: "\"${e.label}\" could not be focused." } }
+    type_into_focus(a.text, pid)?
+}
+
+/// True when the person used the mouse or keyboard after the run started, other
+/// than to answer a question. The starting point must not move forward with
+/// every action, or input during one would be missed.
+priv fn taken_over(started: u64) -> bool needs { Native } {
+    let since = std.num.max(started, Native.answered_ns())
+    let elapsed = ((Native.now_ns() - since) / 1_000_000).to_i64()
+    // The widget is worked by mouse, so the hand that started a request gets a
+    // moment to come to rest.
+    let grace: i64 = if Native.events() != 0 { 1200 } else { 50 }
+    Native.user_idle_ms() + grace < elapsed
+}
+
+/// After this many turns a fresh conversation takes over, because every old
+/// picture is sent again with each new one.
+const FRESH_AFTER: u64 = 6
+
+/// What a run carries from turn to turn.
+priv struct Run {
+    pid: i32
+    yes: bool
+    started: u64
+    els: Vec<bloodesk.screen.Element>
+    /// What happened this turn, for Claude.
+    log: str
+    clean: bool
+}
+
+/// Runs one planned action and notes how it went. Nothing runs after a failure:
+/// later actions were planned on the assumption that this one worked.
+priv fn perform(mut r: Run, a: bloodesk.planner.Action) needs { Native, std.sys.Stdio } fails { Trouble } {
+    if !r.clean { return }
+    if taken_over(r.started) { fail Trouble { message: "You took over, so Bloodesk stopped." } }
+    if !a.why.is_empty() { report("why", a.why) }
+    let res = try run_action(a, r.els, r.pid, r.yes)
+    match res {
+        .Ok(m) => {
+            report("did", m)
+            r.log.push("ok: $m\n")
+        }
+        .Err(t) => {
+            report("failed", t.message)
+            r.log.push("failed: ${t.message}\n")
+            r.clean = false
+        }
+    }
+}
+
+/// Sends one message and carries out the answer, starting the first action as
+/// soon as it has been written. `.None` when the answer could not be used.
+priv fn turn(mut talk: bloodesk.claude.Talk, mut r: Run, ask: str) -> Option<bloodesk.planner.Plan> needs { Native, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    let t0 = Native.now_ns()
+    report("think", "Thinking")
+    let seen = pictures()
+    bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+    r.log = ""
+    r.clean = true
+    let begun = false
+    loop {
+        let heard = bloodesk.claude.hear(mut talk) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+        match heard {
+            .Part(text) => {
+                if !begun && bloodesk.planner.first(text) is .Some(a) {
+                    begun = true
+                    report("time", "first action after ${(Native.now_ns() - t0) / 1_000_000} ms")
+                    perform(mut r, a)?
+                }
+            }
+            .Whole(text) => {
+                report("time", "whole answer read after ${(Native.now_ns() - t0) / 1_000_000} ms")
+                let got = try bloodesk.planner.read(text)
+                match got {
+                    .Ok(p) => {
+                        let skip: u64 = if begun { 1 } else { 0 }
+                        for i in skip..p.actions.len() { perform(mut r, p.actions[i])? }
+                        return .Some(p.clone())
+                    }
+                    .Err(bad) => {
+                        let what = if begun { "Only your first action was run" } else { "Nothing was run" }
+                        r.log.push("$what: ${bad.why}. Answer with one JSON object.\n")
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn wake() -> bloodesk.claude.Talk needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    bloodesk.claude.start(bloodesk.planner.SYSTEM) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+}
+
+/// `talks` holds the conversation in use and, near its end, the next one warming up.
+priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true }
+    let ask = "Request: $goal\n\nScreen:\n${bloodesk.planner.describe(r.els)}"
+    let history = ""
+    let muddled: u64 = 0
+    for n in 1..MAX_TURNS + 1 {
+        let got = turn(mut talks[0], mut r, ask)?
+        if got is .Some(p) {
+            muddled = 0
+            if p.done && r.clean { return p.say.clone() }
+        } else {
+            muddled += 1
+            if muddled == 2 { fail Trouble { message: "Claude's answer did not make sense twice, so Bloodesk stopped." } }
+        }
+        history.push(r.log)
+        Native.eyes_settle(1000)
+        r.els = look(pid)?
+        let now = bloodesk.planner.describe(r.els)
+        ask = "Results, any later actions were skipped:\n${r.log}\nScreen now:\n$now"
+        if n % FRESH_AFTER == FRESH_AFTER - 1 { talks.push(wake()?) }
+        if n % FRESH_AFTER == 0 {
+            let old = talks.swap_remove(0) catch { _ => fail Trouble { message: "Bloodesk lost its conversation with Claude." } }
+            bloodesk.claude.stop(old)
+            ask = "Request: $goal\n\nDone so far:\n$history\nScreen now:\n$now"
+        }
+    }
+    fail Trouble { message: "Stopped after $MAX_TURNS turns without finishing." }
+}
+
+priv fn plan(goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
+    if Native.permissions() & 1 == 0 { fail Trouble { message: NEEDS_ACCESS.clone() } }
+    if Native.watch_person() != 0 { report("time", "could not listen for your input directly, so Bloodesk may stop early") }
+    let talks: Vec<bloodesk.claude.Talk> = [wake()?]
+    if Native.eyes_start(pid) != 0 { report("time", "no Screen Recording access, so working from labels alone") }
+    let res = try steps(mut talks, goal, pid, yes)
+    Native.eyes_stop()
+    for t in move talks { bloodesk.claude.stop(t) }
+    match res {
+        .Ok(m) => m.clone(),
+        .Err(t) => fail Trouble { message: t.message.clone() },
+    }
+}
+
+/// Waits for a whole plan and runs none of it.
+priv fn only_plan(mut talk: bloodesk.claude.Talk, ask: str) -> bloodesk.planner.Plan needs { Native, std.sys.Process } fails { Trouble } {
+    let t0 = Native.now_ns()
+    let seen = pictures()
+    bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+    let begun = false
+    loop {
+        let heard = bloodesk.claude.hear(mut talk) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+        match heard {
+            .Part(text) => {
+                if !begun && bloodesk.planner.first(text) is .Some(_) {
+                    begun = true
+                    report("time", "first action after ${(Native.now_ns() - t0) / 1_000_000} ms")
+                }
+            }
+            .Whole(text) => {
+                report("time", "whole answer after ${(Native.now_ns() - t0) / 1_000_000} ms")
+                return bloodesk.planner.read(text) catch { bloodesk.planner.BadPlan { why } => fail Trouble { message: "Claude's answer could not be used: $why" } }
+            }
+        }
+    }
+}
+
+/// Shows what Claude would do with a saved screen. Performs nothing.
+priv fn rehearse(goal: str) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let raw = std.sys.Stdio.read_all_bytes(SNAPSHOT_BYTES) catch { _ => fail Trouble { message: "Pipe a saved screen in: bloodesk rehearse REQUEST < screen.tsv" } }
+    let text = raw.to_str() catch { _ => fail Trouble { message: "The saved screen is not text." } }
+    let els = bloodesk.screen.parse(text) catch { bloodesk.screen.BadRecord { line } => fail Trouble { message: "Bad screen record: $line" } }
+    let talk = wake()?
+    let res = try only_plan(mut talk, "Request: $goal\n\nScreen:\n${bloodesk.planner.describe(els)}")
+    bloodesk.claude.stop(talk)
+    match res {
+        .Err(t) => fail Trouble { message: t.message.clone() },
+        .Ok(p) => {
+            let out = ""
+            for a in p.actions {
+                let gate = if a.tool == "press_key" { bloodesk.gate.key(a.text) } else if a.tool == "click_at" { bloodesk.gate.click(a.text) } else if a.tool == "type_text" && a.id < 0 { bloodesk.gate.typing(false, a.text) } else if a.id.to_u64() >= els.len() { bloodesk.gate.Verdict.Refuse } else if a.tool == "click" { bloodesk.gate.click(els[a.id.to_u64()].label) } else { bloodesk.gate.typing(els[a.id.to_u64()].secure, a.text) }
+                out.push("${a.tool} id=${a.id} at=${a.x},${a.y} \"${a.text}\" -> $gate${if a.risky { " (flagged risky)" } else { "" }}\n")
+            }
+            out.push("done=${p.done} ${p.say}")
+            out
+        }
+    }
+}
+
+priv fn bench(pid: i32) -> str needs { Native } fails { Trouble } {
+    let rounds: u64 = 50
+    let looks: Vec<u64> = []
+    let finds: Vec<u64> = []
+    let count: u64 = 0
+    for _ in 0..rounds {
+        let t0 = Native.now_ns()
+        let els = look(pid)?
+        let t1 = Native.now_ns()
+        let hit = bloodesk.target.find(els, "no such label")
+        let t2 = Native.now_ns()
+        if hit is .Found(_) { count = 0 }
+        count = els.len()
+        looks.push(t1 - t0)
+        finds.push(t2 - t1)
+    }
+    looks.sort()
+    finds.sort()
+    "elements $count\nlook  p50 ${looks[25] / 1000} us  p95 ${looks[47] / 1000} us\nmatch p50 ${finds[25] / 1000} us  p95 ${finds[47] / 1000} us"
+}
+
+/// Times parsing and matching alone on a made-up screen, so it needs no permissions.
+priv fn bench_core() -> str needs { Native } fails { Trouble } {
+    let raw = ""
+    for i in 0..1000 { raw.push("$i\t10\t20\t100\t40\t1\t0\t0\tAXButton\tItem number $i\n") }
+    let parses: Vec<u64> = []
+    let finds: Vec<u64> = []
+    for _ in 0..200 {
+        let t0 = Native.now_ns()
+        let els = bloodesk.screen.parse(raw) catch { _ => fail Trouble { message: "Bad synthetic screen." } }
+        let t1 = Native.now_ns()
+        let hit = bloodesk.target.find(els, "item number 999")
+        let t2 = Native.now_ns()
+        if !(hit is .Found(999)) { fail Trouble { message: "Matched the wrong element." } }
+        parses.push(t1 - t0)
+        finds.push(t2 - t1)
+    }
+    parses.sort()
+    finds.sort()
+    "1000 synthetic elements, 200 rounds\nparse p50 ${parses[100] / 1000} us  p95 ${parses[190] / 1000} us\nmatch p50 ${finds[100] / 1000} us  p95 ${finds[190] / 1000} us"
+}
+
+priv fn run(args: Vec<str>) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let pid: i32 = 0
+    let yes = false
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if !words.is_empty() {
+            words.push(args[i].clone())
+        } else if args[i] == "--events" {
+            Native.set_events(1)
+        } else if args[i] == "--yes" {
+            yes = true
+        } else if args[i] == "--pid" && i + 1 < args.len() {
+            i += 1
+            pid = (std.num.parse_i64(args[i]) catch { _ => fail Trouble { message: "--pid takes a number." } }).to_i32()
+        } else if args[i] == "--picture" && i + 1 < args.len() {
+            i += 1
+            let path = std.bytes.of_str(args[i])
+            if Native.eyes_load(path) != 0 { fail Trouble { message: "Could not read the picture ${args[i]}." } }
+        } else if args[i] == "--app" && i + 1 < args.len() {
+            i += 1
+            let name = std.bytes.of_str(args[i])
+            pid = Native.pid_of(name)
+            if pid < 0 { fail Trouble { message: "\"${args[i]}\" is not running." } }
+        } else {
+            words.push(args[i].clone())
+        }
+        i += 1
+    }
+    let usage = "usage: bloodesk [--app NAME | --pid N] [--yes] widget | status | request-access | look | bench | bench-core | [--picture FILE] rehearse REQUEST | do REQUEST"
+    if words.is_empty() {
+        if Native.in_bundle() == 0 { fail Trouble { message: usage } }
+        words.push("widget")
+    }
+    match words[0] {
+        "status" => {
+            let p = Native.permissions()
+            "accessibility: ${p & 1 == 1}\nscreen recording: ${p & 2 == 2}"
+        }
+        "widget" => {
+            if Native.widget() != 0 { fail Trouble { message: "The widget could not start." } }
+            ""
+        }
+        "widget-shots" => {
+            if words.len() != 2 { fail Trouble { message: usage } }
+            let dir = std.bytes.of_str(words[1])
+            if Native.widget_shots(dir) != 0 { fail Trouble { message: "Could not write the pictures." } }
+            "Wrote the pictures to ${words[1]}"
+        }
+        "request-access" => {
+            if Native.request_access() == 1 { "Accessibility access is already on." } else { "macOS is asking for Accessibility access. Turn on the app it names, then run: bloodesk status" }
+        }
+        "look" => {
+            let out = ""
+            for e in look(pid)? { out.push("${e.id}  ${e.role}  ${e.label}${if e.on { "  (on)" } else { "" }}\n") }
+            out
+        }
+        "rehearse" => rehearse(std.text.join(words.slice(1, words.len()), " "))?,
+        "bench" => bench(pid)?,
+        "bench-core" => bench_core()?,
+        "do" => act(std.text.join(words.slice(1, words.len()), " "), pid, yes)?,
+        _ => fail Trouble { message: usage },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    provide { Native } {
+        try {
+            let text = run(std.os.args())?
+            if Native.events() != 0 { report("done", text) } else { std.sys.Stdio.write_out("$text\n")? }
+            0
+        } catch {
+            Trouble { message } => {
+                if Native.events() != 0 { report("error", message) } else { std.sys.Stdio.eprintln(message) }
+                1
+            }
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

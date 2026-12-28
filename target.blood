@@ -1,0 +1,55 @@
+namespace bloodesk.target
+
+@derive(Copy)
+pub enum Match {
+    Found(u64)
+    Ambiguous(u64)
+    Missing
+}
+
+priv fn clickable(role: str) -> bool {
+    role == "AXButton" || role == "AXMenuItem" || role == "AXMenuBarItem" || role == "AXCheckBox"
+        || role == "AXRadioButton" || role == "AXPopUpButton" || role == "AXMenuButton"
+        || role == "AXLink" || role == "AXTextField" || role == "AXTextArea" || role == "AXTab"
+}
+
+/// 0 means no match. Exact beats prefix beats substring; controls beat text.
+priv fn score(e: bloodesk.screen.Element, want: str) -> u64 {
+    if !e.enabled { return 0 }
+    let have = bloodesk.command.lower(e.label)
+    let base: u64 = if have == want { 100 } else if have.starts_with(want) { 60 } else if have.contains(want) { 30 } else { 0 }
+    if base == 0 { 0 } else if clickable(e.role) { base + 20 } else { base }
+}
+
+/// Finds the one best element. A tie is reported, never guessed.
+pub fn find(els: Vec<bloodesk.screen.Element>, label: str) -> Match {
+    let want = bloodesk.command.lower(label)
+    let best: u64 = 0
+    let at: u64 = 0
+    let ties: u64 = 0
+    for i in 0..els.len() {
+        let s = score(els[i], want)
+        if s > best {
+            best = s
+            at = i
+            ties = 1
+        } else if s == best && s > 0 {
+            ties += 1
+        }
+    }
+    if best == 0 { .Missing } else if ties > 1 { .Ambiguous(ties) } else { .Found(at) }
+}
+
+/// The label of the smallest element at a screen point, or nothing.
+pub fn at(els: Vec<bloodesk.screen.Element>, x: i64, y: i64) -> str {
+    let best: i64 = -1
+    let label = ""
+    for e in els {
+        if x < e.x || y < e.y || x >= e.x + e.w || y >= e.y + e.h { continue }
+        if best < 0 || e.w * e.h < best {
+            best = e.w * e.h
+            label = e.label.clone()
+        }
+    }
+    label
+}

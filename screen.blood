@@ -1,0 +1,49 @@
+namespace bloodesk.screen
+
+/// One labelled thing on screen, in global screen points.
+pub struct Element {
+    pub id: i64
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub enabled: bool
+    pub secure: bool
+    /// A checkbox or toggle that is on.
+    pub on: bool
+    pub role: str
+    pub label: str
+}
+
+pub fn Element.center_x(e: Element) -> i64 { e.x + e.w / 2 }
+pub fn Element.center_y(e: Element) -> i64 { e.y + e.h / 2 }
+
+/// A record the native layer should never have produced.
+pub struct BadRecord { pub line: str }
+
+priv fn num(s: str, line: str) -> i64 fails { BadRecord } {
+    std.num.parse_i64(s) catch { _ => fail BadRecord { line: line.clone() } }
+}
+
+/// Parses the native layer's records: ten tab-separated fields per line.
+pub fn parse(raw: str) -> Vec<Element> fails { BadRecord } {
+    let out: Vec<Element> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() != 10 { fail BadRecord { line: line.clone() } }
+        out.push(Element {
+            id: num(f[0], line)?,
+            x: num(f[1], line)?,
+            y: num(f[2], line)?,
+            w: num(f[3], line)?,
+            h: num(f[4], line)?,
+            enabled: f[5] == "1",
+            secure: f[6] == "1",
+            on: f[7] == "1",
+            role: f[8].clone(),
+            label: f[9].clone(),
+        })
+    }
+    out
+}

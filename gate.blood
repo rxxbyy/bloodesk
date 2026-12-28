@@ -1,0 +1,48 @@
+namespace bloodesk.gate
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Allow
+    Confirm
+    Refuse
+}
+
+/// English and Spanish. Claude can flag more, in any language.
+const RISKY: [str; 36] = [
+    "send", "delete", "remove", "erase", "pay", "buy", "purchase", "order",
+    "submit", "publish", "post", "transfer", "confirm", "empty trash", "sign out", "reset",
+    "enviar", "envía", "eliminar", "borrar", "suprimir", "quitar", "pagar", "comprar", "pedido",
+    "publicar", "transferir", "confirmar", "vaciar", "cerrar sesi", "restablecer", "descartar", "discard",
+    "trash", "papelera", "basura",
+]
+
+/// Whether pressing something with this label needs the person's go-ahead.
+/// Matches anywhere in the label, so it over-asks rather than under-asks.
+pub fn click(label: str) -> Verdict {
+    let low = bloodesk.command.lower(label)
+    for word in RISKY {
+        if low.contains(word) { return .Confirm }
+    }
+    .Allow
+}
+
+/// Bloodesk never types into a password field, and a line break counts as Return.
+pub fn typing(secure: bool, text: str) -> Verdict {
+    if secure { .Refuse } else if text.contains("\n") || text.contains("\r") { .Confirm } else { .Allow }
+}
+
+const SAFE_KEYS: [str; 20] = [
+    "tab", "escape", "up", "down", "left", "right", "cmd+a", "cmd+b", "cmd+i", "cmd+u",
+    "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+f", "cmd+s", "cmd+n", "cmd+t", "cmd+l", "cmd+shift+z",
+]
+
+/// Whether a key Claude chose needs the person's go-ahead. Return can send a
+/// message, space can press a focused button, and cmd+q can lose work, so
+/// anything not known to be harmless is asked about.
+pub fn key(name: str) -> Verdict {
+    let low = bloodesk.command.lower(name)
+    for safe in SAFE_KEYS {
+        if low == safe { return .Allow }
+    }
+    .Confirm
+}

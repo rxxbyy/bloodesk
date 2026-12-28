@@ -1,0 +1,73 @@
+namespace bloodesk.planner_tests
+
+test "reads a plan" {
+    let p = bloodesk.planner.read(r#"{"actions":[{"tool":"click","id":7},{"tool":"type_text","id":3,"text":"a \"b\""}],"done":true,"say":"Ok"}"#)?
+    assert p.actions.len() == 2
+    assert p.actions[0].id == 7
+    assert p.actions[1].text == "a \"b\""
+    assert p.done
+}
+
+test "one bad action rejects the whole plan" {
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"click","id":7},{"tool":"click"}],"done":false,"say":""}"#)).is_err()
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"shell","text":"ls"}],"done":false,"say":""}"#)).is_err()
+    assert (try bloodesk.planner.read(r#"{"actions":[],"done":false,"say":""}"#)).is_err()
+    assert (try bloodesk.planner.read("Sure! I will click it.")).is_err()
+}
+
+test "messages escape screen text" {
+    let m = bloodesk.claude.message("say \"hi\"\nnow", b"{\"type\":\"image\"},")
+    let c = std.json.Cursor.new(m.view_of())
+    let parts = c.field("message")?.field("content")?
+    let texts: Vec<str> = []
+    while parts.next_elem()? is .Some(p) { texts.push(p.str_or("text", "")?) }
+    assert texts.len() == 2
+    assert texts[1] == "say \"hi\"\nnow"
+}
+
+test "only the result event is an answer" {
+    assert bloodesk.claude.answer(b"{\"type\":\"system\",\"subtype\":\"init\"}")? is .None
+    assert bloodesk.claude.answer(b"{\"type\":\"result\",\"is_error\":false,\"result\":\"hi\"}")? is .Some(_)
+}
+
+test "keys and shortcuts" {
+    assert bloodesk.keys.parse("Cmd+Shift+Z") == .Some(bloodesk.keys.Chord { code: 6, flags: 0x120000 })
+    assert bloodesk.keys.parse("return") == .Some(bloodesk.keys.Chord { code: 36, flags: 0 })
+    assert bloodesk.keys.parse("hyper+a") is .None
+    assert bloodesk.gate.key("cmd+a") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.key("cmd+q") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.click("trash can icon") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.key("return") == bloodesk.gate.Verdict.Confirm
+}
+
+test "the first action is ready before the answer ends" {
+    let half = r#"{"actions":[{"tool":"type_text","id":3,"text":"a } \" ] b"#
+    assert bloodesk.planner.first(half) is .None
+    let one = "$half\"},{\"tool\":\"cli"
+    let ready = false
+    if bloodesk.planner.first(one) is .Some(a) {
+        ready = a.id == 3 && a.text == "a } \" ] b"
+    }
+    assert ready
+    assert bloodesk.planner.first(r#"{"say":"[{","actions":[{"tool":"shell","text":"ls"}"#) is .None
+    assert bloodesk.planner.first(r#"{"actions":[],"done":true}"#) is .None
+}
+
+test "points need both coordinates and a name" {
+    let p = bloodesk.planner.read(r#"{"actions":[{"tool":"click_at","x":5,"y":9,"text":"brush"}],"done":false}"#)?
+    assert p.actions[0].x == 5
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"click_at","x":5,"text":"brush"}],"done":false}"#)).is_err()
+    assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"click_at","x":5,"y":9}],"done":false}"#)).is_err()
+}
+
+test "partial output adds up to words" {
+    assert bloodesk.claude.piece(b"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ab\"}}}")? == "ab"
+    assert bloodesk.claude.piece(b"{\"type\":\"system\"}")? == ""
+}
+
+test "the smallest thing under a point is found" {
+    let els = bloodesk.screen.parse("0\t0\t0\t100\t100\t1\t0\t0\tAXWindow\tMail\n1\t10\t10\t20\t20\t1\t0\t0\tAXButton\tSend\n")?
+    assert bloodesk.target.at(els, 15, 15) == "Send"
+    assert bloodesk.target.at(els, 50, 50) == "Mail"
+    assert bloodesk.target.at(els, 200, 5) == ""
+}

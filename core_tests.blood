@@ -1,0 +1,51 @@
+namespace bloodesk.core_tests
+
+const RAW: str = "0\t10\t20\t100\t40\t1\t0\t0\tAXButton\tSave\n1\t10\t80\t100\t40\t1\t0\t0\tAXStaticText\tSave\n2\t0\t0\t50\t20\t0\t0\t0\tAXButton\tDelete\n3\t0\t9\t50\t20\t1\t1\t0\tAXTextField\t\n4\t0\t0\t5\t5\t1\t0\t0\tAXButton\tOpen\n5\t9\t0\t5\t5\t1\t0\t0\tAXButton\tOpen\n"
+
+test "parses records" {
+    let els = bloodesk.screen.parse(RAW)?
+    assert els.len() == 6
+    assert els[0].label == "Save"
+    assert els[0].center_x() == 60
+    assert els[0].center_y() == 40
+    assert !els[2].enabled
+    assert els[3].secure
+}
+
+test "rejects a damaged record" {
+    assert (try bloodesk.screen.parse("1\t2\n")).is_err()
+}
+
+test "direct commands skip the planner" {
+    assert bloodesk.command.parse("Click Save") == bloodesk.command.Command.Click("Save")
+    assert bloodesk.command.parse("click on Save As") == bloodesk.command.Command.Click("Save As")
+    assert bloodesk.command.parse("type Hello Ana") == bloodesk.command.Command.Type("Hello Ana")
+    assert bloodesk.command.parse("press Return") == bloodesk.command.Command.Press("return")
+}
+
+test "multi-step requests go to the planner" {
+    assert bloodesk.command.parse("type hi, then make it bold") == bloodesk.command.Command.Plan("type hi, then make it bold")
+    assert bloodesk.command.parse("click Save and then quit") == bloodesk.command.Command.Plan("click Save and then quit")
+}
+
+test "matching prefers controls and refuses to guess" {
+    let els = bloodesk.screen.parse(RAW)?
+    assert bloodesk.target.find(els, "save") is .Found(0)
+    assert bloodesk.target.find(els, "open") is .Ambiguous(2)
+    assert bloodesk.target.find(els, "delete") is .Missing
+}
+
+test "risky labels need confirmation" {
+    assert bloodesk.gate.click("Send Message") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.click("Save") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.typing(true, "x") == bloodesk.gate.Verdict.Refuse
+    assert bloodesk.gate.typing(false, "x") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.typing(false, "x\ny") == bloodesk.gate.Verdict.Confirm
+}
+
+test "risky labels are caught in Spanish too" {
+    assert bloodesk.gate.click("Enviar mensaje") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.click("Eliminar") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.click("Vaciar papelera") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.click("negrita") == bloodesk.gate.Verdict.Allow
+}

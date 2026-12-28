@@ -1,0 +1,45 @@
+namespace bloodesk.command
+
+/// A request Bloodesk can carry out locally, with no model call.
+@derive(Eq, Show)
+pub enum Command {
+    Click(str)
+    Type(str)
+    Press(str)
+    /// Not a direct command: needs a planner.
+    Plan(str)
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn after(s: str, low: str, prefix: str) -> Option<str> {
+    if low.starts_with(prefix) && s.len() > prefix.len() {
+        .Some(s[prefix.len()..].trim().clone())
+    } else {
+        .None
+    }
+}
+
+/// Anything with several steps goes to the planner whole: half-running
+/// "click Save and then quit" would be worse than being slower.
+priv fn compound(low: str) -> bool {
+    low.contains(" and ") || low.contains(" then ") || low.contains(", ")
+}
+
+pub fn parse(text: str) -> Command {
+    let s = text.trim().clone()
+    let low = lower(s)
+    if compound(low) { return .Plan(s.clone()) }
+    if after(s, low, "type ") is .Some(t) { return .Type(t.clone()) }
+    if after(s, low, "click on ") is .Some(t) { return .Click(t.clone()) }
+    if after(s, low, "click ") is .Some(t) { return .Click(t.clone()) }
+    if after(s, low, "press ") is .Some(t) { return .Press(lower(t)) }
+    .Plan(s.clone())
+}
