@@ -97,10 +97,18 @@ A blood drop floats over every app, full-screen ones included. Click it, or pres
 Control+Option+Space, and say what you want done in the app you are using. It
 starts when you pause.
 
-To change something while it works, click the drop or press the shortcut again and
-say it: "no, make it blue". It pauses before its next step, listens, and carries on
-with what is already done. Click once more without speaking to stop. Using the mouse
-or keyboard also pauses it; if you say nothing for 15 seconds, it stops.
+While it works the microphone stays open, so you need no hands: a white dot in the
+drop shows it. It closes when the request ends.
+
+- **Answer a question** by saying "yes" or "no", "sí" or "no". Only a short, clear yes
+  that begins after the question appears counts.
+- **Change something** by saying it: "no, make it blue". It pauses before its next
+  step and keeps what is already done.
+- **Stop** by saying "stop" or "para".
+
+Using the mouse or keyboard pauses it; if you say nothing for 15 seconds, it stops.
+You can also click the drop or press the shortcut to say a change, and click again
+to stop. Turn the open microphone off with Listen While Working in the menu.
 
 - The liquid follows your voice while it listens and drains if something fails.
 - Small labels show what it heard, a short reason for each step and what it did.
@@ -112,7 +120,10 @@ or keyboard also pauses it; if you say nothing for 15 seconds, it stops.
 - Drag it anywhere. Right-click to type instead, change the listening language or quit.
 
 Speech is recognised on your Mac and is not recorded; the resulting text goes to
-Claude if the request needs planning. Bloodesk.app needs its own Accessibility,
+Claude if the request needs planning. That includes anything said near the Mac while
+the microphone is open during a request. What the Mac itself is playing is filtered
+out, and Claude is told to ignore talk that is not meant for it, but another person
+in the room can still answer or change a request. Bloodesk.app needs its own Accessibility,
 Microphone, Speech Recognition and (optionally) Screen Recording permissions. Rebuilding it resets them unless
 it is signed with a lasting identity, such as a self-signed code signing
 certificate in your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file

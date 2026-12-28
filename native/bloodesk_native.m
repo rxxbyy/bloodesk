@@ -538,10 +538,13 @@ static void leave_with_parent(void) {
 }
 
 // What the widget passes on from the person, one line each: "y" or "n" answers a
-// question, "hold" means a change is being spoken, "go TEXT" is that change.
+// question, "hold" means something is being said, "go TEXT" is a change they made
+// on purpose, "heard TEXT" came from the open microphone, "early TEXT" too but
+// began before the latest question was up, and "drop" means it was nothing.
 static NSCondition *g_inbox;
 static int g_held, g_reply = -1;
 static NSString *g_note;
+static int g_how; // 0 on purpose, 1 heard, 2 early
 
 static void read_inbox(void) {
     char *line = NULL;
@@ -552,7 +555,19 @@ static void read_inbox(void) {
             [g_inbox lock];
             if ([s isEqual:@"y"] || [s isEqual:@"n"]) g_reply = [s isEqual:@"y"];
             else if ([s isEqual:@"hold"]) g_held = 1;
-            else if ([s hasPrefix:@"go "]) { g_note = [s substringFromIndex:3]; g_held = 0; }
+            else if ([s isEqual:@"drop"]) g_held = 0;
+            else {
+                NSArray *how = @[ @"go ", @"heard ", @"early " ];
+                for (int i = 0; i < 3; i++) {
+                    if (![s hasPrefix:how[i]]) continue;
+                    NSString *t = [s substringFromIndex:[how[i] length]];
+                    // Two things said before either was read belong together, and
+                    // count as the less certain of the two.
+                    g_how = g_note ? MAX(g_how, i) : i;
+                    g_note = g_note ? [NSString stringWithFormat:@"%@. %@", g_note, t] : t;
+                    g_held = 0;
+                }
+            }
             [g_inbox broadcast];
             [g_inbox unlock];
         }
@@ -561,12 +576,12 @@ static void read_inbox(void) {
     leave(); // the widget is gone
 }
 
-// Waits for the answer to a question: 1 yes, 0 no. Starting to say something
-// else also counts as no.
+// Waits for the answer to a question: 1 yes, 0 no, 2 something was said, which
+// bloodesk_note has.
 int32_t bloodesk_reply(void) {
     [g_inbox lock];
-    while (g_reply < 0 && !g_held && !g_note) [g_inbox wait];
-    int r = g_reply == 1;
+    while (g_reply < 0 && !g_note) [g_inbox wait];
+    int r = g_reply >= 0 ? g_reply : 2;
     g_reply = -1;
     [g_inbox unlock];
     return r;
@@ -590,18 +605,29 @@ int32_t bloodesk_spoken(int64_t ms) {
     return r;
 }
 
-// Takes what the person said, waiting up to `ms` for them to finish. Bytes
-// written, 0 for nothing.
-int64_t bloodesk_note(int64_t ms, uint8_t *out, size_t cap) {
+// Copies what the person said, waiting up to `ms` for them to finish, and
+// forgets it if `take` is set. Bytes written, 0 if it was nothing, -1 if they
+// are still going.
+int64_t bloodesk_note(int64_t ms, int32_t take, uint8_t *out, size_t cap) {
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
     [g_inbox lock];
-    while (!g_note && [g_inbox waitUntilDate:until]) {}
+    while (!g_note && g_held && [g_inbox waitUntilDate:until]) {}
+    int going = !g_note && g_held;
     NSData *d = [g_note dataUsingEncoding:NSUTF8StringEncoding];
-    g_note = nil;
+    if (take) g_note = nil;
     [g_inbox unlock];
+    if (going) return -1;
     if (!d.length || d.length > cap) return 0;
     memcpy(out, d.bytes, d.length);
     return (int64_t)d.length;
+}
+
+// How the latest note came in: 0 on purpose, 1 heard, 2 heard early.
+int32_t bloodesk_note_how(void) {
+    [g_inbox lock];
+    int h = g_how;
+    [g_inbox unlock];
+    return h;
 }
 
 void bloodesk_set_events(int32_t on) {

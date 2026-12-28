@@ -41,6 +41,7 @@ static NSColor *rgb(int hex, CGFloat a) {
 @property BOOL still;       // Reduce Motion
 @property NSRect yesRect, noRect;
 @property CGFloat roomW, roomH; // space for labels between the drop and the far screen edges
+@property BOOL hearing;         // the microphone is on during a request
 @property BOOL typingField;     // keep room for the text field
 @property(copy) void (^onClick)(void);
 @property(copy) void (^onMoved)(void);
@@ -335,10 +336,19 @@ static NSString *decorated(Note *n) {
     }
 }
 
+// A dot in the drop whenever the microphone is open during a request.
+- (void)drawHearing {
+    CGFloat s = 7 + 5 * _voice;
+    NSRect d = self.dropRect;
+    [rgb(0xFFFFFF, 0.95) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(d) - s / 2, NSMinY(d) + 23 - s / 2, s, s)] fill];
+}
+
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
     [self drawNotes];
     [self drawDrop];
+    if (_hearing) [self drawHearing];
 }
 
 - (void)mouseDown:(NSEvent *)e {
@@ -398,13 +408,17 @@ static NSString *decorated(Note *n) {
 @interface Widget : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 @end
 
+@interface Widget ()
+@property (atomic) SFSpeechAudioBufferRecognitionRequest *request; // the audio thread reads it
+@end
+
 @implementation Widget {
     DropPanel *_panel;
     DropView *_view;
     NSTimer *_tick;
     CFTimeInterval _last;
     AVAudioEngine *_engine;
-    SFSpeechAudioBufferRecognitionRequest *_request;
+    SFSpeechRecognizer *_recognizer;
     SFSpeechRecognitionTask *_speech;
     NSString *_heard;
     CFTimeInterval _heardAt, _quietAt;
@@ -414,6 +428,10 @@ static NSString *decorated(Note *n) {
     NSInteger _run;
     NSTextField *_field;
     BOOL _stopping, _ended;
+    BOOL _hands;    // the microphone is on for the length of a request
+    BOOL _held;     // the request is waiting for the end of what is being said
+    CFTimeInterval _beganAt, _askedAt;
+    int _failures;
     BOOL _changing; // the person is saying a change to the request under way
     NSRunningApplication *_target; // the last app in use that is not Bloodesk
 }
@@ -580,7 +598,8 @@ static BOOL usable(NSRunningApplication *a) {
         if (_heard.length ? now - _heardAt > 1.3 : now - _quietAt > 8) [self finishListening];
         return;
     }
-    BOOL moving = _view.mood == MoodThinking || _view.mood == MoodActing;
+    if (_hands && _heard.length && now - _heardAt > (_view.mood == MoodAsking ? 0.7 : 1.2)) [self passOn];
+    BOOL moving = _hands || _view.mood == MoodThinking || _view.mood == MoodActing;
     if (!moving && !_view.growing && fabs(_view.level - (_view.mood == MoodFailed ? 0.16 : 1)) < 0.005) {
         [_tick invalidate];
         _tick = nil;
@@ -611,6 +630,7 @@ static BOOL usable(NSRunningApplication *a) {
 }
 
 - (void)endWith:(NSString *)kind text:(NSString *)text {
+    if (_hands) [self closeMicrophone];
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "end | %s: %s\n", kind.UTF8String, text.UTF8String);
     if (_changing) { // the change came to nothing, so the paused request stops too
         _changing = NO;
@@ -631,6 +651,7 @@ static BOOL usable(NSRunningApplication *a) {
 
 // Holds the request under way until the person has said what to change.
 - (void)pause {
+    if (_hands) [self closeMicrophone]; // it opens again for the change itself
     _changing = YES;
     [self tell:@"hold"];
 }
@@ -665,7 +686,7 @@ static BOOL hears(NSString *locale) {
 // recognise by itself, trying the person's own regions first.
 - (NSString *)language {
     NSArray<NSString *> *mine = NSLocale.preferredLanguages;
-    NSString *pick = [NSUserDefaults.standardUserDefaults stringForKey:@"language"];
+    NSString *pick = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_LANGUAGE"] ?: [NSUserDefaults.standardUserDefaults stringForKey:@"language"];
     if (!pick) return mine.firstObject ?: @"en-US";
     NSString *base = [pick componentsSeparatedByString:@"-"].firstObject;
     NSArray *usual = [base isEqual:@"es"] ? @[ @"es-MX", @"es-ES", @"es-US" ] : @[ @"en-US", @"en-GB" ];
@@ -681,31 +702,46 @@ static NSString *speech_problem(NSError *e) {
     return [NSString stringWithFormat:@"Speech recognition failed: %@ (%@ %ld)", e.localizedDescription, e.domain, (long)e.code];
 }
 
-- (void)openMicrophone {
-    if (_engine || (_task && !_changing)) return;
+// `hands` keeps it open for a whole request, where failing is not an error: the
+// request goes on and the drop still takes clicks.
+- (void)openMicrophone { [self openMicrophone:NO]; }
+
+- (void)openMicrophone:(BOOL)hands {
+    if (_engine || (!hands && _task && !_changing)) return;
     SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:self.language]];
     // Speech stays on this Mac. If that is not possible, do not quietly send it away.
     if (!rec.available || !rec.supportsOnDeviceRecognition) {
-        [self endWith:@"error" text:[NSString stringWithFormat:@"On-device speech is not ready for %@. Turn on Dictation for it, or right-click to choose another language.", self.language]];
+        if (!hands) [self endWith:@"error" text:[NSString stringWithFormat:@"On-device speech is not ready for %@. Turn on Dictation for it, or right-click to choose another language.", self.language]];
         return;
     }
+    _recognizer = rec;
     _engine = [AVAudioEngine new];
     AVAudioInputNode *mic = _engine.inputNode;
+    if (hands && [mic setVoiceProcessingEnabled:YES error:nil]) {
+        // Takes what this Mac is playing out of what the microphone hears, so a
+        // video cannot answer for the person. Leaves other sound as loud as it was.
+        mic.voiceProcessingOtherAudioDuckingConfiguration = (AVAudioVoiceProcessingOtherAudioDuckingConfiguration){ .enableAdvancedDucking = NO, .duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin };
+    }
     AVAudioFormat *fmt = [mic outputFormatForBus:0];
     if (fmt.sampleRate <= 0 || fmt.channelCount == 0) {
         _engine = nil;
-        [self endWith:@"error" text:@"No microphone found."];
+        if (!hands) [self endWith:@"error" text:@"No microphone found."];
         return;
     }
-    SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
-    req.requiresOnDeviceRecognition = YES;
-    req.shouldReportPartialResults = YES;
-    _request = req;
+    BOOL rehearsed = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SPEAK"] != nil;
     __weak Widget *me = self;
+    AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:fmt.sampleRate channels:1];
     [mic installTapOnBus:0 bufferSize:1024 format:fmt block:^(AVAudioPCMBuffer *b, AVAudioTime *when) {
         (void)when;
-        [req appendAudioPCMBuffer:b];
         float *x = b.floatChannelData ? b.floatChannelData[0] : NULL, sum = 0;
+        if (hands && x && fmt.channelCount > 1) { // the cleaned-up voice is in the first channel
+            AVAudioPCMBuffer *one = [[AVAudioPCMBuffer alloc] initWithPCMFormat:mono frameCapacity:b.frameLength];
+            one.frameLength = b.frameLength;
+            for (AVAudioFrameCount i = 0; i < b.frameLength; i++) one.floatChannelData[0][i] = x[i * b.stride];
+            b = one;
+            x = one.floatChannelData[0];
+        }
+        if (!rehearsed) [me.request appendAudioPCMBuffer:b];
         for (AVAudioFrameCount i = 0; x && i < b.frameLength; i++) sum += x[i] * x[i];
         float db = 20 * log10f(sqrtf(sum / MAX(1u, b.frameLength)) + 1e-6f);
         CGFloat v = MIN(1, MAX(0, (db + 50) / 38));
@@ -715,16 +751,33 @@ static NSString *speech_problem(NSError *e) {
     [_engine prepare];
     if (![_engine startAndReturnError:&err]) {
         [self closeMicrophone];
-        [self endWith:@"error" text:@"The microphone could not start."];
+        if (!hands) [self endWith:@"error" text:@"The microphone could not start."];
         return;
     }
+    _hands = _view.hearing = hands;
+    _failures = 0;
+    if (!hands) {
+        _run++;
+        [self clearNotes];
+        [self say:@"heard" text:@"Listening…"];
+        [self setMood:MoodListening];
+    }
+    [self listenAfresh];
+}
+
+// Starts on the next thing said, with the microphone already open.
+- (void)listenAfresh {
+    SFSpeechRecognitionTask *old = _speech;
+    SFSpeechAudioBufferRecognitionRequest *was = self.request, *req = [SFSpeechAudioBufferRecognitionRequest new];
+    req.requiresOnDeviceRecognition = YES;
+    req.shouldReportPartialResults = YES;
+    self.request = req;
+    [was endAudio];
+    [old cancel];
     _heard = nil;
-    _run++;
-    [self clearNotes];
     _quietAt = _heardAt = CACurrentMediaTime();
-    [self say:@"heard" text:@"Listening…"];
-    [self setMood:MoodListening];
-    _speech = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *e) {
+    __weak Widget *me = self;
+    _speech = [_recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *e) {
         NSString *text = r.bestTranscription.formattedString;
         dispatch_async(dispatch_get_main_queue(), ^{
             [me heard:text from:req];
@@ -733,21 +786,65 @@ static NSString *speech_problem(NSError *e) {
     }];
 }
 
+// Hands-free: something was said and then a pause. The request decides what it
+// means; this only says when it began.
+- (void)passOn {
+    NSString *text = [[_heard componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+    BOOL early = _view.mood == MoodAsking && _beganAt < _askedAt + 0.3;
+    [self listenAfresh];
+    _held = NO;
+    if (!early) [self say:@"heard" text:text]; // else it would push the question's buttons away
+    if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", early ? "early" : "passed on", text.UTF8String);
+    [self tell:[early ? @"early " : @"heard " stringByAppendingString:text]];
+    if (_view.mood == MoodIdle) [self setMood:MoodThinking];
+}
+
++ (BOOL)handsFree { return ![NSUserDefaults.standardUserDefaults boolForKey:@"clickToTalk"]; }
+
+- (void)switchHandsFree {
+    BOOL on = Widget.handsFree;
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:@"clickToTalk"];
+    if (on && _hands) [self closeMicrophone];
+    else if (!on && _task && !_changing) [self openHands];
+}
+
+// Only with permissions already given: a request is no time for a new prompt.
+- (void)openHands {
+    if (!Widget.handsFree || !NSBundle.mainBundle.infoDictionary[@"NSSpeechRecognitionUsageDescription"]) return;
+    if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) return;
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return;
+    [self openMicrophone:YES];
+}
+
 - (void)voice:(CGFloat)v {
-    if (_view.mood == MoodListening) _view.voice += (v - _view.voice) * 0.5;
+    if (_hands || _view.mood == MoodListening) _view.voice += (v - _view.voice) * 0.5;
 }
 
 - (void)heard:(NSString *)text from:(SFSpeechAudioBufferRecognitionRequest *)req {
-    if (req != _request || !text.length || [text isEqual:_heard]) return;
+    if (req != self.request || !text.length || [text isEqual:_heard]) return;
+    if (!_heard) _beganAt = CACurrentMediaTime();
     _heard = text;
     _heardAt = CACurrentMediaTime();
-    [self say:@"heard" text:text];
+    _failures = 0;
+    if (!_hands) { [self say:@"heard" text:text]; return; }
+    // Hold the next step until it is clear what was said. A question waits anyway.
+    if (!_held && _view.mood != MoodAsking) {
+        _held = YES;
+        [self tell:@"hold"];
+    }
 }
 
 // Words already heard still count, so a late error does not discard them.
 - (void)speechFailed:(NSError *)e from:(SFSpeechAudioBufferRecognitionRequest *)req {
-    if (req != _request || _heard.length) return;
+    if (req != self.request || _heard.length) return;
     NSString *why = speech_problem(e);
+    if (_hands) { // silence ends a recognition now and then; just start the next
+        if (++_failures > (why ? 3 : 60)) { [self closeMicrophone]; return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{
+            if (self->_hands && req == self.request && !self->_heard.length) [self listenAfresh];
+        });
+        return;
+    }
     if (!why) return;
     [self closeMicrophone];
     [self endWith:@"error" text:why];
@@ -758,12 +855,15 @@ static NSString *speech_problem(NSError *e) {
         [_engine.inputNode removeTapOnBus:0];
         [_engine stop];
     }
-    [_request endAudio];
+    if (_held) [self tell:@"drop"];
+    _held = _hands = _view.hearing = NO;
+    [self.request endAudio];
     [_speech cancel];
     _engine = nil;
-    _request = nil;
+    self.request = nil;
     _speech = nil;
     _view.voice = 0;
+    _view.needsDisplay = YES;
 }
 
 - (void)finishListening {
@@ -783,6 +883,7 @@ static NSString *speech_problem(NSError *e) {
         [self say:@"heard" text:text];
         [self tell:[@"go " stringByAppendingString:[[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "]]];
         [self setMood:MoodThinking];
+        [self openHands];
         return;
     }
     if (_task) return;
@@ -791,6 +892,9 @@ static NSString *speech_problem(NSError *e) {
     [self clearNotes];
     [self say:@"heard" text:text];
     if (!front) { [self endWith:@"error" text:@"Open the app you want to use first."]; return; }
+    // A test must never run in whatever app happens to be in front.
+    NSString *only = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_ONLY"];
+    if (only && ![front.bundleIdentifier isEqual:only]) { [self endWith:@"error" text:@"Test skipped: another app is in front."]; return; }
     if (!AXIsProcessTrusted()) {
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES });
         [self endWith:@"error" text:@"Turn on Accessibility for Bloodesk in System Settings, then ask again."];
@@ -833,6 +937,7 @@ static NSString *speech_problem(NSError *e) {
     if (![t launchAndReturnError:&err]) { [self endWith:@"error" text:@"Bloodesk could not start."]; return; }
     _task = t;
     [self setMood:MoodThinking];
+    [self openHands];
 }
 
 - (void)read:(NSData *)d from:(NSTask *)t {
@@ -848,7 +953,32 @@ static NSString *speech_problem(NSError *e) {
     }
 }
 
+// For testing: BLOODESK_WIDGET_SPEAK="ask=/a.wav;did=/b.wav" plays each file into
+// the recogniser, instead of the microphone, the first time that event arrives.
+- (void)rehearse:(NSString *)when {
+    static NSMutableSet *used;
+    if (!used) used = [NSMutableSet set];
+    for (NSString *part in [NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SPEAK"] componentsSeparatedByString:@";"]) {
+        NSArray *p = [part componentsSeparatedByString:@"="];
+        if (p.count != 2 || ![p[0] isEqual:when] || [used containsObject:part]) continue;
+        [used addObject:part];
+        AVAudioFile *f = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:p[1]] error:nil];
+        __weak Widget *me = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            usleep(600000);
+            for (;;) {
+                AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:f.processingFormat frameCapacity:2048];
+                if (![f readIntoBuffer:b error:nil] || !b.frameLength) break;
+                [me.request appendAudioPCMBuffer:b];
+                usleep((useconds_t)(1e6 * b.frameLength / f.processingFormat.sampleRate));
+            }
+        });
+        return;
+    }
+}
+
 - (void)event:(NSString *)kind text:(NSString *)text {
+    if ([kind isEqual:@"did"]) [self rehearse:@"did"];
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", kind.UTF8String, text.UTF8String);
     if ([kind isEqual:@"time"] || _ended) return;
     if (_changing) { // do not talk over the person
@@ -865,6 +995,13 @@ static NSString *speech_problem(NSError *e) {
         [self endWith:kind text:text];
         return;
     }
+    if ([kind isEqual:@"answered"]) { // by voice, so the question is still showing
+        [self dropQuestion];
+        [self say:@"why" text:text];
+        [self setMood:MoodActing];
+        return;
+    }
+    if ([kind isEqual:@"ask"]) { _askedAt = CACurrentMediaTime(); [self rehearse:@"ask"]; }
     [self say:kind text:text];
     [self setMood:[kind isEqual:@"think"] ? MoodThinking : [kind isEqual:@"ask"] ? MoodAsking : MoodActing];
 }
@@ -877,6 +1014,10 @@ static NSString *speech_problem(NSError *e) {
     if (!_ended) [self endWith:@"error" text:_stopping ? @"Stopped." : @"Bloodesk ended unexpectedly."];
 }
 
+- (void)dropQuestion {
+    for (Note *n in _view.notes.copy) if ([n.kind isEqual:@"ask"]) [_view.notes removeObject:n];
+}
+
 - (void)answer:(BOOL)yes {
     if (_view.mood != MoodAsking) return;
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) {
@@ -884,7 +1025,7 @@ static NSString *speech_problem(NSError *e) {
         fprintf(stderr, "answer | %s, from event type %ld sent by process %lld\n", yes ? "yes" : "no", (long)e.type, e.CGEvent ? CGEventGetIntegerValueField(e.CGEvent, kCGEventSourceUnixProcessID) : -1);
     }
     [self tell:yes ? @"y" : @"n"];
-    [_view.notes removeLastObject];
+    [self dropQuestion];
     [self say:@"why" text:yes ? @"You said yes" : @"You said no"];
     [self setMood:MoodActing];
 }
@@ -976,6 +1117,9 @@ static NSString *speech_problem(NSError *e) {
         li.representedObject = l.count > 1 ? l[1] : nil;
         li.state = (l.count > 1 ? [now hasPrefix:l[1]] : now == nil) ? NSControlStateValueOn : NSControlStateValueOff;
     }
+    i = [m addItemWithTitle:@"Listen While Working" action:@selector(switchHandsFree) keyEquivalent:@""];
+    i.target = self;
+    i.state = Widget.handsFree ? NSControlStateValueOn : NSControlStateValueOff;
     [m addItemWithTitle:@"Listen In" action:nil keyEquivalent:@""].submenu = lang;
     [m addItem:NSMenuItem.separatorItem];
     i = [m addItemWithTitle:@"Quit Bloodesk" action:@selector(terminate:) keyEquivalent:@""];
@@ -1047,6 +1191,7 @@ int32_t bloodesk_widget_shots(const uint8_t *dir, size_t len) {
             v.mood = [s[1] integerValue];
             v.voice = 0.5;
             v.left = v.top = [s[0] hasSuffix:@"topleft"];
+            v.hearing = v.mood == MoodThinking || v.mood == MoodActing || v.mood == MoodAsking;
             if ([s[0] isEqual:@"narrow"]) v.roomW = 200;
             for (NSArray *n in s[2]) [v note:n[0] text:n[1]];
             for (int i = 0; i < ([s[0] isEqual:@"typing"] ? 48 : 200); i++) [v step:1 / 30.0];

@@ -49,3 +49,10 @@ test "risky labels are caught in Spanish too" {
     assert bloodesk.gate.click("Vaciar papelera") == bloodesk.gate.Verdict.Confirm
     assert bloodesk.gate.click("negrita") == bloodesk.gate.Verdict.Allow
 }
+
+test "spoken answers" {
+    for s in ["Sí", "sí, adelante", "Yes.", "ok", "Go ahead", "yes please", "¡Dale!", "sí por favor"] { assert bloodesk.command.spoken(s) == bloodesk.command.Spoken.Yes }
+    for s in ["No", "no gracias", "no, no", "Nope"] { assert bloodesk.command.spoken(s) == bloodesk.command.Spoken.No }
+    for s in ["para", "Stop!", "para ya", "cancela"] { assert bloodesk.command.spoken(s) == bloodesk.command.Spoken.Stop }
+    for s in ["", "sí pero hazlo rojo", "it", "do", "por favor", "yes no", "no sí", "para que sea azul", "no, make it blue", "I said yes to him yesterday", "ya"] { assert bloodesk.command.spoken(s) == bloodesk.command.Spoken.Other }
+}
