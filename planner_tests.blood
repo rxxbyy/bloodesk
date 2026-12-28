@@ -108,3 +108,13 @@ test "opening an app is a direct command" {
     assert bloodesk.command.parse("abre Notas") == bloodesk.command.Command.Open("Notas")
     assert bloodesk.command.parse("abre Notas y escribe hola") == bloodesk.command.Command.Plan("abre Notas y escribe hola")
 }
+
+test "pages get more questions than apps" {
+    assert bloodesk.gate.browser("com.brave.Browser")
+    assert !bloodesk.gate.browser("com.apple.TextEdit")
+    assert bloodesk.gate.page("Download now") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.page("Iniciar sesión") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.page("Send") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.page("Next picture") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.click("Download now") == bloodesk.gate.Verdict.Allow
+}

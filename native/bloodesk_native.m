@@ -472,6 +472,15 @@ int32_t bloodesk_app_is(int32_t pid, const uint8_t *bundle, size_t len) {
     }
 }
 
+int64_t bloodesk_app_bundle(int32_t pid, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *d = [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d.length || d.length > cap) return 0;
+        memcpy(out, d.bytes, d.length);
+        return (int64_t)d.length;
+    }
+}
+
 // The name of a running app as the person sees it.
 int64_t bloodesk_app_name(int32_t pid, uint8_t *out, size_t cap) {
     @autoreleasepool {
@@ -528,9 +537,79 @@ static void leave_with_parent(void) {
     if (getppid() != parent || parent == 1) leave(); // it left before we were watching
 }
 
+// What the widget passes on from the person, one line each: "y" or "n" answers a
+// question, "hold" means a change is being spoken, "go TEXT" is that change.
+static NSCondition *g_inbox;
+static int g_held, g_reply = -1;
+static NSString *g_note;
+
+static void read_inbox(void) {
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, stdin) > 0) {
+        @autoreleasepool {
+            NSString *s = [@(line) stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+            [g_inbox lock];
+            if ([s isEqual:@"y"] || [s isEqual:@"n"]) g_reply = [s isEqual:@"y"];
+            else if ([s isEqual:@"hold"]) g_held = 1;
+            else if ([s hasPrefix:@"go "]) { g_note = [s substringFromIndex:3]; g_held = 0; }
+            [g_inbox broadcast];
+            [g_inbox unlock];
+        }
+    }
+    free(line);
+    leave(); // the widget is gone
+}
+
+// Waits for the answer to a question: 1 yes, 0 no. Starting to say something
+// else also counts as no.
+int32_t bloodesk_reply(void) {
+    [g_inbox lock];
+    while (g_reply < 0 && !g_held && !g_note) [g_inbox wait];
+    int r = g_reply == 1;
+    g_reply = -1;
+    [g_inbox unlock];
+    return r;
+}
+
+// Drops an answer given before the question was asked.
+void bloodesk_reply_clear(void) {
+    [g_inbox lock];
+    g_reply = -1;
+    [g_inbox unlock];
+}
+
+// 1 as soon as the person is saying, or has said, something; 0 after `ms`.
+int32_t bloodesk_spoken(int64_t ms) {
+    if (!g_inbox) return 0;
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [g_inbox lock];
+    while (!g_held && !g_note && [g_inbox waitUntilDate:until]) {}
+    int r = g_held || g_note;
+    [g_inbox unlock];
+    return r;
+}
+
+// Takes what the person said, waiting up to `ms` for them to finish. Bytes
+// written, 0 for nothing.
+int64_t bloodesk_note(int64_t ms, uint8_t *out, size_t cap) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [g_inbox lock];
+    while (!g_note && [g_inbox waitUntilDate:until]) {}
+    NSData *d = [g_note dataUsingEncoding:NSUTF8StringEncoding];
+    g_note = nil;
+    [g_inbox unlock];
+    if (!d.length || d.length > cap) return 0;
+    memcpy(out, d.bytes, d.length);
+    return (int64_t)d.length;
+}
+
 void bloodesk_set_events(int32_t on) {
     g_events = on;
-    if (on) leave_with_parent();
+    if (!on) return;
+    leave_with_parent();
+    g_inbox = [NSCondition new];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ read_inbox(); });
 }
 int32_t bloodesk_events(void) { return g_events; }
 

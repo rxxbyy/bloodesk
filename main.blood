@@ -12,6 +12,11 @@ pub extern service Native {
     fn menu(id: i64) -> i32 = "bloodesk_menu";
     fn app_find(name: [u8], mut out: [u8]) -> i64 = "bloodesk_app_find";
     fn app_open(path: [u8]) -> i32 = "bloodesk_app_open";
+    fn app_bundle(pid: i32, mut out: [u8]) -> i64 = "bloodesk_app_bundle";
+    fn reply() -> i32 = "bloodesk_reply";
+    fn reply_clear() = "bloodesk_reply_clear";
+    fn spoken(ms: i64) -> i32 = "bloodesk_spoken";
+    fn note(ms: i64, mut out: [u8]) -> i64 = "bloodesk_note";
     fn app_is(pid: i32, bundle: [u8]) -> i32 = "bloodesk_app_is";
     fn app_name(pid: i32, mut out: [u8]) -> i64 = "bloodesk_app_name";
     fn type_text(pid: i32, text: [u8]) -> i32 = "bloodesk_type";
@@ -78,7 +83,14 @@ priv fn front(pid: i32) needs { Native } fails { Trouble } {
 /// Puts a question to the person. Anything but y or yes is a no.
 priv fn confirmed(question: str, yes: bool) -> bool needs { Native, std.sys.Stdio } {
     if yes { return true }
-    report("ask", if Native.events() != 0 { question.clone() } else { "$question [y/N]" })
+    if Native.events() != 0 {
+        Native.reply_clear()
+        report("ask", question)
+        let agreed = Native.reply() == 1
+        Native.note_answer()
+        return agreed
+    }
+    report("ask", "$question [y/N]")
     let line = std.bytes.Bytes.with_capacity(64)
     let n = std.sys.Stdio.read_in(mut line) ?? 0
     Native.note_answer()
@@ -87,10 +99,23 @@ priv fn confirmed(question: str, yes: bool) -> bool needs { Native, std.sys.Stdi
     answer == "y" || answer == "yes"
 }
 
+/// Whether pressing this needs the person's go-ahead in this app.
+priv fn risky_label(label: str, pid: i32) -> bool needs { Native } {
+    let verdict = if bloodesk.gate.browser(bundle_of(pid)) { bloodesk.gate.page(label) } else { bloodesk.gate.click(label) }
+    verdict == bloodesk.gate.Verdict.Confirm
+}
+
+priv fn bundle_of(pid: i32) -> str needs { Native } {
+    let raw: Vec<u8> = Vec.filled<u8>(512, 0)
+    let n = Native.app_bundle(pid, mut raw)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) ?? ""
+}
+
 priv fn press_element(e: bloodesk.screen.Element, pid: i32, yes: bool, risky: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
     let name = e.label.clone()
     if !e.enabled { fail Trouble { message: "\"$name\" is disabled." } }
-    if (risky || bloodesk.gate.click(name) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press \"$name\"?", yes) {
+    if (risky || risky_label(name, pid)) && !confirmed("Press \"$name\"?", yes) {
         fail Trouble { message: "The person declined pressing \"$name\"." }
     }
     if Native.press(e.id) == 0 { return "pressed \"$name\"" }
@@ -210,12 +235,12 @@ priv struct Spot { x: i64, y: i64 }
 
 /// Turns a point in Claude's picture into a place on screen. Claude's own name
 /// for it and the label of whatever macOS has there must both pass the gate.
-priv fn spot(a: bloodesk.planner.Action, x: i64, y: i64, els: Vec<bloodesk.screen.Element>, what: str, yes: bool) -> Spot needs { Native, std.sys.Stdio } fails { Trouble } {
+priv fn spot(a: bloodesk.planner.Action, x: i64, y: i64, els: Vec<bloodesk.screen.Element>, pid: i32, what: str, yes: bool) -> Spot needs { Native, std.sys.Stdio } fails { Trouble } {
     let name = a.text.clone()
     if Native.eyes_check(x, y) == -1 { fail Trouble { message: "That point is not on the picture." } }
     let at = Spot { x: Native.eyes_x(x), y: Native.eyes_y(y) }
     let under = bloodesk.target.at(els, at.x, at.y)
-    let risky = a.risky || bloodesk.gate.click(name) == bloodesk.gate.Verdict.Confirm || bloodesk.gate.click(under) == bloodesk.gate.Verdict.Confirm
+    let risky = a.risky || risky_label(name, pid) || risky_label(under, pid)
     if risky && !confirmed("$what \"$name\"?", yes) { fail Trouble { message: "The person declined that on \"$name\"." } }
     at
 }
@@ -232,7 +257,7 @@ priv fn landed(code: i32, what: str, name: str) -> str fails { Trouble } {
 
 priv fn click_point(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
     let right = a.tool == "right_click"
-    let at = spot(a, a.x, a.y, els, if right { "Right-click" } else { "Click" }, yes)?
+    let at = spot(a, a.x, a.y, els, pid, if right { "Right-click" } else { "Click" }, yes)?
     front(pid)?
     unchanged(a.x, a.y, a.text)?
     let did = if right { "right-clicked" } else { "clicked" }
@@ -240,12 +265,12 @@ priv fn click_point(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element
 }
 
 priv fn drag(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
-    let from = spot(a, a.x, a.y, els, "Drag", yes)?
+    let from = spot(a, a.x, a.y, els, pid, "Drag", yes)?
     // What it is dropped on matters as much as what is dragged.
     if Native.eyes_check(a.to_x, a.to_y) == -1 { fail Trouble { message: "The end of the drag is not on the picture." } }
     let to = Spot { x: Native.eyes_x(a.to_x), y: Native.eyes_y(a.to_y) }
     let onto = bloodesk.target.at(els, to.x, to.y)
-    if bloodesk.gate.click(onto) == bloodesk.gate.Verdict.Confirm && !confirmed("Drag \"${a.text}\" onto \"$onto\"?", yes) { fail Trouble { message: "The person declined that drag." } }
+    if risky_label(onto, pid) && !confirmed("Drag \"${a.text}\" onto \"$onto\"?", yes) { fail Trouble { message: "The person declined that drag." } }
     front(pid)?
     unchanged(a.x, a.y, a.text)?
     landed(Native.drag(pid, from.x, from.y, to.x, to.y), "dragged \"${a.text}\"", a.text)?
@@ -327,6 +352,40 @@ priv struct Run {
     home: i32
     /// Bundle ids of apps this request may use.
     agreed: Vec<str>
+    /// What the person said since Claude was last asked.
+    said: str
+}
+
+/// How long a paused request waits to be told what to do.
+const PAUSE_MS: i64 = 15_000
+
+/// Takes in a change the person is saying or has said. It joins the request, and
+/// nothing planned before it runs.
+priv fn take_note(mut r: Run) needs { Native } fails { Trouble } {
+    if Native.spoken(0) == 0 { return }
+    let raw: Vec<u8> = Vec.filled<u8>(16_384, 0)
+    let n = Native.note(120_000, mut raw)
+    if n <= 0 { fail Trouble { message: "Stopped." } }
+    let text = std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) catch { _ => fail Trouble { message: "That could not be read." } }
+    r.said.push("The person just said: $text\n")
+    r.goal.push("\nThe person just said: $text")
+    r.clean = false
+    r.started = Native.now_ns()
+}
+
+/// Runs before every action. Using the mouse or keyboard pauses the request, so
+/// the person can say what to change; if they say nothing, it stops.
+priv fn check_in(mut r: Run) needs { Native } fails { Trouble } {
+    if Native.spoken(0) == 0 && taken_over(r.started) {
+        let stopped = "You took over, so Bloodesk stopped."
+        if Native.events() == 0 { fail Trouble { message: stopped.clone() } }
+        // The input may be the click or shortcut that starts a change.
+        if Native.spoken(300) == 0 {
+            report("paused", "Paused. Click me to change something, or I will stop.")
+            if Native.spoken(PAUSE_MS) == 0 { fail Trouble { message: stopped.clone() } }
+        }
+    }
+    take_note(mut r)?
 }
 
 /// Moves the run to another app. The old list and picture go with the old app,
@@ -354,7 +413,8 @@ priv fn change_app(mut r: Run, name: str) -> str needs { Native, std.sys.Stdio }
 /// later actions were planned on the assumption that this one worked.
 priv fn perform(mut r: Run, a: bloodesk.planner.Action) needs { Native, std.sys.Stdio } fails { Trouble } {
     if !r.clean { return }
-    if taken_over(r.started) { fail Trouble { message: "You took over, so Bloodesk stopped." } }
+    check_in(mut r)?
+    if !r.clean { return }
     if !a.why.is_empty() { report("why", a.why) }
     let res = if a.tool == "open_app" { try change_app(mut r, a.text) } else { try run_action(a, r.els, r.pid, r.yes) }
     match res {
@@ -416,7 +476,7 @@ priv fn wake() -> bloodesk.claude.Talk needs { std.sys.Env, std.sys.Process } fa
 
 /// `talks` holds the conversation in use and, near its end, the next one warming up.
 priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
-    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true, goal: goal.clone(), home: pid, agreed: [] }
+    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true, goal: goal.clone(), home: pid, agreed: [], said: "" }
     let ask = "Request: $goal\n\nApp: ${app_name(r.pid)}\nScreen:\n${bloodesk.planner.describe(r.els)}"
     let history = ""
     let muddled: u64 = 0
@@ -424,6 +484,8 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
         let got = turn(mut talks[0], mut r, ask)?
         if got is .Some(p) {
             muddled = 0
+            // A change can arrive while the last step runs.
+            take_note(mut r)?
             if p.done && r.clean { return p.say.clone() }
         } else {
             muddled += 1
@@ -433,12 +495,13 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
         Native.eyes_settle(1000)
         r.els = look(r.pid)?
         let now = "App: ${app_name(r.pid)}\n${bloodesk.planner.describe(r.els)}"
-        ask = "Results, any later actions were skipped:\n${r.log}\nScreen now:\n$now"
+        ask = "${r.said}Results, any later actions were skipped:\n${r.log}\nScreen now:\n$now"
+        r.said = ""
         if n % FRESH_AFTER == FRESH_AFTER - 1 { talks.push(wake()?) }
         if n % FRESH_AFTER == 0 {
             let old = talks.swap_remove(0) catch { _ => fail Trouble { message: "Bloodesk lost its conversation with Claude." } }
             bloodesk.claude.stop(old)
-            ask = "Request: $goal\n\nDone so far:\n$history\nScreen now:\n$now"
+            ask = "Request: ${r.goal}\n\nDone so far:\n$history\nScreen now:\n$now"
         }
     }
     fail Trouble { message: "Stopped after $MAX_TURNS turns without finishing." }
