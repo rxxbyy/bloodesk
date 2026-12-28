@@ -6,7 +6,14 @@ pub extern service Native {
     fn snapshot(pid: i32, mut out: [u8]) -> i64 = "bloodesk_snapshot";
     fn press(id: i64) -> i32 = "bloodesk_press";
     fn focus(id: i64) -> i32 = "bloodesk_focus";
-    fn click(pid: i32, x: i64, y: i64) -> i32 = "bloodesk_click";
+    fn click(pid: i32, x: i64, y: i64, right: i32) -> i32 = "bloodesk_click";
+    fn scroll(pid: i32, x: i64, y: i64, dx: i64, dy: i64) -> i32 = "bloodesk_scroll";
+    fn drag(pid: i32, x: i64, y: i64, tx: i64, ty: i64) -> i32 = "bloodesk_drag";
+    fn menu(id: i64) -> i32 = "bloodesk_menu";
+    fn app_find(name: [u8], mut out: [u8]) -> i64 = "bloodesk_app_find";
+    fn app_open(path: [u8]) -> i32 = "bloodesk_app_open";
+    fn app_is(pid: i32, bundle: [u8]) -> i32 = "bloodesk_app_is";
+    fn app_name(pid: i32, mut out: [u8]) -> i64 = "bloodesk_app_name";
     fn type_text(pid: i32, text: [u8]) -> i32 = "bloodesk_type";
     fn key(pid: i32, code: i32, flags: u64) -> i32 = "bloodesk_key";
     fn user_idle_ms() -> i64 = "bloodesk_user_idle_ms";
@@ -88,7 +95,7 @@ priv fn press_element(e: bloodesk.screen.Element, pid: i32, yes: bool, risky: bo
     }
     if Native.press(e.id) == 0 { return "pressed \"$name\"" }
     front(pid)?
-    let code = Native.click(pid, e.center_x(), e.center_y())
+    let code = Native.click(pid, e.center_x(), e.center_y(), 0)
     if code == -3 { fail Trouble { message: "\"$name\" is covered by another app, so Bloodesk did not click." } }
     done(code, "clicked \"$name\"")?
 }
@@ -116,6 +123,44 @@ priv fn press_key(name: str, pid: i32) -> str needs { Native } fails { Trouble }
     said
 }
 
+priv fn find_app(name: str) -> Option<bloodesk.gate.App> needs { Native } {
+    let want = std.bytes.of_str(name)
+    let raw: Vec<u8> = Vec.filled<u8>(8192, 0)
+    let n = Native.app_find(want, mut raw)
+    if n <= 0 { return .None }
+    let f = (std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) ?? "").split("\t")
+    if f.len() != 4 { return .None }
+    .Some(bloodesk.gate.App { bundle: f[0].clone(), shown: f[1].clone(), file: f[2].clone(), path: f[3].clone() })
+}
+
+priv fn is_app(pid: i32, bundle: str) -> bool needs { Native } {
+    let id = std.bytes.of_str(bundle)
+    Native.app_is(pid, id) == 1
+}
+
+priv fn app_name(pid: i32) -> str needs { Native } {
+    let raw: Vec<u8> = Vec.filled<u8>(512, 0)
+    let n = Native.app_name(pid, mut raw)
+    if n <= 0 { return "an app" }
+    std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) ?? "an app"
+}
+
+/// Opens or switches to an app and returns its pid. `agreed` lists the apps this
+/// request may already use, so nobody is asked about the same one twice.
+priv fn open_app(app: bloodesk.gate.App, request: str, mut agreed: Vec<str>, yes: bool) -> i32 needs { Native, std.sys.Stdio } fails { Trouble } {
+    let verdict = bloodesk.gate.app(app, request)
+    if verdict == bloodesk.gate.Verdict.Refuse { fail Trouble { message: "Bloodesk does not open ${app.shown} by itself." } }
+    if verdict == bloodesk.gate.Verdict.Confirm && !agreed.contains(app.bundle) && !confirmed("Continue in ${app.shown}?", yes) {
+        fail Trouble { message: "The person declined opening ${app.shown}." }
+    }
+    agreed.push(app.bundle.clone())
+    let path = std.bytes.of_str(app.path)
+    let pid = Native.app_open(path)
+    if pid <= 0 { fail Trouble { message: "${app.shown} did not open." } }
+    front(pid)?
+    pid
+}
+
 /// Runs one request against an app. `yes` is the person's own go-ahead for risky presses.
 priv fn act(request: str, wanted: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
     // Fixed once: if focus moves later, the request still belongs to the same app.
@@ -133,6 +178,13 @@ priv fn act(request: str, wanted: i32, yes: bool) -> str needs { Native, std.sys
         }
         .Type(text) => type_into_focus(text, pid)?,
         .Press(name) => press_key(name, pid)?,
+        .Open(name) => {
+            // "Open the file menu" is not about an app, so Claude gets it.
+            let .Some(app) = find_app(name) else { return plan(request, pid, yes)? }
+            let agreed: Vec<str> = []
+            open_app(app, request, mut agreed, yes)?
+            "opened ${app.shown}"
+        }
         .Plan(goal) => plan(goal, pid, yes)?,
     }
 }
@@ -143,40 +195,88 @@ const PICTURE_BYTES: u64 = 8_388_608
 
 /// What the app looks like now and what happened since the last look, ready to
 /// send. Empty without Screen Recording access: labels alone still work.
-priv fn pictures() -> std.bytes.Bytes needs { Native } {
+priv fn pictures(pid: i32) -> std.bytes.Bytes needs { Native } {
     let raw: Vec<u8> = Vec.filled<u8>(PICTURE_BYTES, 0)
     let n = Native.eyes_frames(mut raw)
+    if n == -1 && Native.eyes_start(pid) == 0 { n = Native.eyes_frames(mut raw) }
     let out = std.bytes.Bytes.new()
     if n > 0 { out.push_bytes(raw.view_of()[0..n.to_u64()]) }
     out
 }
 
-/// Clicks something Claude can see but macOS does not list. Claude's own name
+/// Somewhere to use the mouse, in screen points.
+@derive(Copy)
+priv struct Spot { x: i64, y: i64 }
+
+/// Turns a point in Claude's picture into a place on screen. Claude's own name
 /// for it and the label of whatever macOS has there must both pass the gate.
-priv fn click_point(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+priv fn spot(a: bloodesk.planner.Action, x: i64, y: i64, els: Vec<bloodesk.screen.Element>, what: str, yes: bool) -> Spot needs { Native, std.sys.Stdio } fails { Trouble } {
     let name = a.text.clone()
-    if Native.eyes_check(a.x, a.y) == -1 { fail Trouble { message: "That point is not on the picture." } }
-    let x = Native.eyes_x(a.x)
-    let y = Native.eyes_y(a.y)
-    let under = bloodesk.target.at(els, x, y)
+    if Native.eyes_check(x, y) == -1 { fail Trouble { message: "That point is not on the picture." } }
+    let at = Spot { x: Native.eyes_x(x), y: Native.eyes_y(y) }
+    let under = bloodesk.target.at(els, at.x, at.y)
     let risky = a.risky || bloodesk.gate.click(name) == bloodesk.gate.Verdict.Confirm || bloodesk.gate.click(under) == bloodesk.gate.Verdict.Confirm
-    if risky && !confirmed("Click \"$name\"?", yes) { fail Trouble { message: "The person declined clicking \"$name\"." } }
+    if risky && !confirmed("$what \"$name\"?", yes) { fail Trouble { message: "The person declined that on \"$name\"." } }
+    at
+}
+
+/// Checked last, because answering a question takes time.
+priv fn unchanged(x: i64, y: i64, name: str) needs { Native } fails { Trouble } {
+    if Native.eyes_check(x, y) != 0 { fail Trouble { message: "The screen changed where \"$name\" was, so Bloodesk left it alone. Look again." } }
+}
+
+priv fn landed(code: i32, what: str, name: str) -> str fails { Trouble } {
+    if code == -3 { fail Trouble { message: "\"$name\" is covered by another app, so Bloodesk left it alone." } }
+    done(code, what)?
+}
+
+priv fn click_point(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+    let right = a.tool == "right_click"
+    let at = spot(a, a.x, a.y, els, if right { "Right-click" } else { "Click" }, yes)?
     front(pid)?
-    // Checked last, because answering a question takes time.
-    if Native.eyes_check(a.x, a.y) != 0 { fail Trouble { message: "The screen changed where \"$name\" was, so Bloodesk did not click. Look again." } }
-    let code = Native.click(pid, x, y)
-    if code == -3 { fail Trouble { message: "\"$name\" is covered by another app, so Bloodesk did not click." } }
-    done(code, "clicked \"$name\"")?
+    unchanged(a.x, a.y, a.text)?
+    let did = if right { "right-clicked" } else { "clicked" }
+    landed(Native.click(pid, at.x, at.y, if right { 1 } else { 0 }), "$did \"${a.text}\"", a.text)?
+}
+
+priv fn drag(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+    let from = spot(a, a.x, a.y, els, "Drag", yes)?
+    // What it is dropped on matters as much as what is dragged.
+    if Native.eyes_check(a.to_x, a.to_y) == -1 { fail Trouble { message: "The end of the drag is not on the picture." } }
+    let to = Spot { x: Native.eyes_x(a.to_x), y: Native.eyes_y(a.to_y) }
+    let onto = bloodesk.target.at(els, to.x, to.y)
+    if bloodesk.gate.click(onto) == bloodesk.gate.Verdict.Confirm && !confirmed("Drag \"${a.text}\" onto \"$onto\"?", yes) { fail Trouble { message: "The person declined that drag." } }
+    front(pid)?
+    unchanged(a.x, a.y, a.text)?
+    landed(Native.drag(pid, from.x, from.y, to.x, to.y), "dragged \"${a.text}\"", a.text)?
+}
+
+priv fn scroll(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32) -> str needs { Native } fails { Trouble } {
+    let at = Spot { x: 0, y: 0 }
+    if a.id >= 0 {
+        if a.id.to_u64() >= els.len() { fail Trouble { message: "No element has that id." } }
+        at = Spot { x: els[a.id.to_u64()].center_x(), y: els[a.id.to_u64()].center_y() }
+    } else {
+        if Native.eyes_check(a.x, a.y) == -1 { fail Trouble { message: "That point is not on the picture." } }
+        at = Spot { x: Native.eyes_x(a.x), y: Native.eyes_y(a.y) }
+    }
+    front(pid)?
+    let far = a.amount * 120
+    let dx: i64 = if a.text == "right" { far } else if a.text == "left" { 0 - far } else { 0 }
+    let dy: i64 = if a.text == "down" { far } else if a.text == "up" { 0 - far } else { 0 }
+    landed(Native.scroll(pid, at.x, at.y, dx, dy), "scrolled ${a.text}", "That place")?
 }
 
 priv fn run_action(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
     if a.tool == "press_key" {
-        if (a.risky || bloodesk.gate.key(a.text) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press ${a.text}?", yes) {
+        if (a.risky || bloodesk.gate.key(a.text, is_app(pid, "com.apple.finder")) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press ${a.text}?", yes) {
             fail Trouble { message: "The person declined pressing ${a.text}." }
         }
         return press_key(a.text, pid)?
     }
-    if a.tool == "click_at" { return click_point(a, els, pid, yes)? }
+    if a.tool == "click_at" || a.tool == "right_click" && a.id < 0 { return click_point(a, els, pid, yes)? }
+    if a.tool == "drag" { return drag(a, els, pid, yes)? }
+    if a.tool == "scroll" { return scroll(a, els, pid)? }
     if a.tool == "type_text" && a.id < 0 {
         if (a.risky || bloodesk.gate.typing(false, a.text) == bloodesk.gate.Verdict.Confirm) && !confirmed("Type this?\n${a.text}\n", yes) { fail Trouble { message: "The person declined typing that." } }
         return type_into_focus(a.text, pid)?
@@ -184,6 +284,12 @@ priv fn run_action(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>
     if a.id.to_u64() >= els.len() { fail Trouble { message: "No element has that id." } }
     let e = els[a.id.to_u64()].clone()
     if a.tool == "click" { return press_element(e, pid, yes, a.risky)? }
+    if a.tool == "right_click" {
+        // Only opens a menu: choosing from it is a separate, checked step.
+        if Native.menu(e.id) == 0 { return "opened the menu of \"${e.label}\"" }
+        front(pid)?
+        return landed(Native.click(pid, e.center_x(), e.center_y(), 1), "right-clicked \"${e.label}\"", e.label)?
+    }
     let verdict = bloodesk.gate.typing(e.secure, a.text)
     if verdict == bloodesk.gate.Verdict.Refuse { fail Trouble { message: "Bloodesk does not type into password fields." } }
     if (a.risky || verdict == bloodesk.gate.Verdict.Confirm) && !confirmed("Type this into \"${e.label}\"?\n${a.text}\n", yes) { fail Trouble { message: "The person declined typing that." } }
@@ -216,6 +322,32 @@ priv struct Run {
     /// What happened this turn, for Claude.
     log: str
     clean: bool
+    goal: str
+    /// The app the request started in.
+    home: i32
+    /// Bundle ids of apps this request may use.
+    agreed: Vec<str>
+}
+
+/// Moves the run to another app. The old list and picture go with the old app,
+/// so nothing planned from them can act on the new one.
+priv fn change_app(mut r: Run, name: str) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
+    let .Some(app) = find_app(name) else { fail Trouble { message: "There is no app called \"$name\"." } }
+    // The app the person started in, or already agreed to, needs no question.
+    if is_app(r.pid, app.bundle) {
+        front(r.pid)?
+        return "went back to ${app.shown}"
+    }
+    let pid = if is_app(r.home, app.bundle) {
+        front(r.home)?
+        r.home
+    } else {
+        open_app(app, r.goal, mut r.agreed, r.yes)?
+    }
+    r.pid = pid
+    r.els = []
+    Native.eyes_start(pid)
+    "switched to ${app.shown}"
 }
 
 /// Runs one planned action and notes how it went. Nothing runs after a failure:
@@ -224,7 +356,7 @@ priv fn perform(mut r: Run, a: bloodesk.planner.Action) needs { Native, std.sys.
     if !r.clean { return }
     if taken_over(r.started) { fail Trouble { message: "You took over, so Bloodesk stopped." } }
     if !a.why.is_empty() { report("why", a.why) }
-    let res = try run_action(a, r.els, r.pid, r.yes)
+    let res = if a.tool == "open_app" { try change_app(mut r, a.text) } else { try run_action(a, r.els, r.pid, r.yes) }
     match res {
         .Ok(m) => {
             report("did", m)
@@ -243,7 +375,7 @@ priv fn perform(mut r: Run, a: bloodesk.planner.Action) needs { Native, std.sys.
 priv fn turn(mut talk: bloodesk.claude.Talk, mut r: Run, ask: str) -> Option<bloodesk.planner.Plan> needs { Native, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let t0 = Native.now_ns()
     report("think", "Thinking")
-    let seen = pictures()
+    let seen = pictures(r.pid)
     bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
     r.log = ""
     r.clean = true
@@ -284,8 +416,8 @@ priv fn wake() -> bloodesk.claude.Talk needs { std.sys.Env, std.sys.Process } fa
 
 /// `talks` holds the conversation in use and, near its end, the next one warming up.
 priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
-    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true }
-    let ask = "Request: $goal\n\nScreen:\n${bloodesk.planner.describe(r.els)}"
+    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true, goal: goal.clone(), home: pid, agreed: [] }
+    let ask = "Request: $goal\n\nApp: ${app_name(r.pid)}\nScreen:\n${bloodesk.planner.describe(r.els)}"
     let history = ""
     let muddled: u64 = 0
     for n in 1..MAX_TURNS + 1 {
@@ -299,8 +431,8 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
         }
         history.push(r.log)
         Native.eyes_settle(1000)
-        r.els = look(pid)?
-        let now = bloodesk.planner.describe(r.els)
+        r.els = look(r.pid)?
+        let now = "App: ${app_name(r.pid)}\n${bloodesk.planner.describe(r.els)}"
         ask = "Results, any later actions were skipped:\n${r.log}\nScreen now:\n$now"
         if n % FRESH_AFTER == FRESH_AFTER - 1 { talks.push(wake()?) }
         if n % FRESH_AFTER == 0 {
@@ -329,7 +461,7 @@ priv fn plan(goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdi
 /// Waits for a whole plan and runs none of it.
 priv fn only_plan(mut talk: bloodesk.claude.Talk, ask: str) -> bloodesk.planner.Plan needs { Native, std.sys.Process } fails { Trouble } {
     let t0 = Native.now_ns()
-    let seen = pictures()
+    let seen = pictures(0)
     bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
     let begun = false
     loop {
@@ -362,8 +494,8 @@ priv fn rehearse(goal: str) -> str needs { Native, std.sys.Stdio, std.sys.Env, s
         .Ok(p) => {
             let out = ""
             for a in p.actions {
-                let gate = if a.tool == "press_key" { bloodesk.gate.key(a.text) } else if a.tool == "click_at" { bloodesk.gate.click(a.text) } else if a.tool == "type_text" && a.id < 0 { bloodesk.gate.typing(false, a.text) } else if a.id.to_u64() >= els.len() { bloodesk.gate.Verdict.Refuse } else if a.tool == "click" { bloodesk.gate.click(els[a.id.to_u64()].label) } else { bloodesk.gate.typing(els[a.id.to_u64()].secure, a.text) }
-                out.push("${a.tool} id=${a.id} at=${a.x},${a.y} \"${a.text}\" -> $gate${if a.risky { " (flagged risky)" } else { "" }}\n")
+                let gate = if a.tool == "press_key" { bloodesk.gate.key(a.text, false) } else if a.tool == "open_app" { if find_app(a.text) is .Some(app) { bloodesk.gate.app(app, goal) } else { bloodesk.gate.Verdict.Refuse } } else if a.tool == "scroll" { bloodesk.gate.Verdict.Allow } else if a.id < 0 && a.tool != "type_text" { bloodesk.gate.click(a.text) } else if a.tool == "type_text" && a.id < 0 { bloodesk.gate.typing(false, a.text) } else if a.id.to_u64() >= els.len() { bloodesk.gate.Verdict.Refuse } else if a.tool == "click" { bloodesk.gate.click(els[a.id.to_u64()].label) } else { bloodesk.gate.typing(els[a.id.to_u64()].secure, a.text) }
+                out.push("${a.tool} id=${a.id} at=${a.x},${a.y} to=${a.to_x},${a.to_y} \"${a.text}\" -> $gate${if a.risky { " (flagged risky)" } else { "" }}\n")
             }
             out.push("done=${p.done} ${p.say}")
             out

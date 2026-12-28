@@ -8,7 +8,8 @@ It is an independent project, inspired by the publicly described idea behind
 products like OpenAI's Skydive. It is not affiliated with OpenAI and contains
 none of its code.
 
-**Status: early prototype.** It has been tried in TextEdit and Preview, on one Mac
+**Status: early prototype.** It has been tried in TextEdit, Preview,
+Calculator and Brave, on one Mac
 (macOS 27, Spanish). Expect rough edges elsewhere.
 
 ## How it stays fast
@@ -48,7 +49,11 @@ blood build -o build/bloodesk
 ./build/bloodesk --app TextEdit look
 ./build/bloodesk --app TextEdit do "click Bold"
 ./build/bloodesk --app TextEdit do "write a haiku about wind and make it bold"
+./build/bloodesk --app TextEdit do "work out 17 times 23 in Calculator and add the result here"
 ```
+
+It can click, right-click, type, press shortcuts, scroll, drag, and open or switch
+apps. Apps are found by the name you see or their English file name.
 
 macOS asks for Accessibility access for the app you run Bloodesk from, such as Terminal.
 
@@ -64,7 +69,8 @@ subscription.
 
 The labels and visible text of the target app are sent to Claude with each
 planned step. With Screen Recording allowed, so are pictures of that app's
-windows, and only that app's. Recording runs only during a planned request, holds
+windows, and only that app's. When a request moves to another app, that app
+becomes the target and is what gets read and recorded. Recording runs only during a planned request, holds
 the last 8 seconds in memory, is never written to disk, and is wiped and paused
 while a password field is active. Anything else visible in the app's windows can
 be in the pictures. Without Screen Recording, Bloodesk works from labels alone.
@@ -120,19 +126,21 @@ The logic is Blood; the window, drawing and speech are Objective-C.
 - Never types into password fields or reads their contents.
 - Stops a planned run when you use the mouse or keyboard. It listens for the time
   and sender of input events, never what was typed.
+- Asks before moving into an app you did not name, and always before System
+  Settings. It never opens password managers, terminals or script runners. That
+  list is short and by name, so an unlisted one is asked about like any other app.
+- Uses the mouse only where the target app is really under the pointer.
 - Clicks a point in a picture only if the screen still looks the same there.
 
 ## Not there yet
 
-Refusing real password fields and the covered-window check are built but have
-not been tested live. Live screen recording has been tried on
-one real app, Preview; clicking unlabelled things has only been rehearsed on saved
-pictures. The takeover stop is checked
-before each action, so the one under way finishes first. Moving the
-cursor with cmd+down always asks first, which makes appending text clumsy.
+Refusing real password fields has not been tested live. Live screen recording has
+been tried in Preview, and Bloodesk has drawn a simple picture in Brave; both were
+one-off tries. The takeover stop is checked before each
+action, so the one under way finishes first.
 
-Continuous video, drag and scroll, non-US keyboard
-layouts for shortcuts, and apps that expose no accessibility information.
+Continuous video, corrections while it works, non-US keyboard layouts for
+shortcuts, and apps that expose no accessibility information.
 
 ## Test
 

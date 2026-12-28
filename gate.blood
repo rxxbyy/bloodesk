@@ -31,18 +31,69 @@ pub fn typing(secure: bool, text: str) -> Verdict {
     if secure { .Refuse } else if text.contains("\n") || text.contains("\r") { .Confirm } else { .Allow }
 }
 
-const SAFE_KEYS: [str; 20] = [
+const SAFE_KEYS: [str; 22] = [
     "tab", "escape", "up", "down", "left", "right", "cmd+a", "cmd+b", "cmd+i", "cmd+u",
     "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+f", "cmd+s", "cmd+n", "cmd+t", "cmd+l", "cmd+shift+z",
+    "cmd+up", "cmd+down",
 ]
 
 /// Whether a key Claude chose needs the person's go-ahead. Return can send a
 /// message, space can press a focused button, and cmd+q can lose work, so
-/// anything not known to be harmless is asked about.
-pub fn key(name: str) -> Verdict {
+/// anything not known to be harmless is asked about. In Finder cmd+down opens
+/// the selected file; elsewhere it only moves the cursor.
+pub fn key(name: str, finder: bool) -> Verdict {
     let low = bloodesk.command.lower(name)
+    if finder && low == "cmd+down" { return .Confirm }
     for safe in SAFE_KEYS {
         if low == safe { return .Allow }
     }
     .Confirm
+}
+
+/// Apps Bloodesk never opens by itself: they hold passwords or run commands.
+/// Matched against the start of the bundle id.
+const NEVER: [str; 21] = [
+    "com.apple.passwords", "com.apple.keychainaccess", "com.1password", "com.agilebits", "com.bitwarden", "com.lastpass", "com.dashlane",
+    "org.keepassx", "com.apple.terminal", "com.googlecode.iterm2", "net.kovidgoyal.kitty", "dev.warp", "com.mitchellh.ghostty", "org.alacritty",
+    "io.alacritty", "co.zeit.hyper", "com.github.wez.wezterm", "com.apple.scripteditor", "com.apple.automator", "com.apple.shortcuts", "dev.bloodesk",
+]
+
+priv fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 128 }
+
+/// Whether the request names something as a whole word.
+pub fn mentions(request: str, name: str) -> bool {
+    let r = bloodesk.command.lower(request)
+    let n = bloodesk.command.lower(name)
+    if n.is_empty() || n.len() > r.len() { return false }
+    for i in 0..r.len() - n.len() + 1 {
+        let same = for k in 0..n.len() {
+            if r.byte(i + k) != n.byte(k) { break false }
+        } else {
+            true
+        }
+        let end = i + n.len()
+        if same && (i == 0 || !letter(r.byte(i - 1))) && (end == r.len() || !letter(r.byte(end))) { return true }
+    }
+    false
+}
+
+/// An installed app. `shown` is its name on screen, which is translated; `file`
+/// is the name of its file, which is not.
+pub struct App {
+    pub bundle: str
+    pub shown: str
+    pub file: str
+    pub path: str
+}
+
+/// Whether moving on to another app needs the person's go-ahead. Going where
+/// they said is fine, except into the Mac's own settings.
+pub fn app(a: App, request: str) -> Verdict {
+    let id = bloodesk.command.lower(a.bundle)
+    if id.is_empty() { return .Refuse }
+    for never in NEVER {
+        if id.starts_with(never) { return .Refuse }
+    }
+    if id == "com.apple.systempreferences" { return .Confirm }
+    if mentions(request, a.shown) || mentions(request, a.file) { .Allow } else { .Confirm }
 }

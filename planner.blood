@@ -1,13 +1,17 @@
 namespace bloodesk.planner
 
 pub const SYSTEM: str = """
-    You operate a Mac for the person who typed the request. You see the front app as a list of elements, one per line: id, role, label. You may also get pictures of its windows: "Screen now" is the newest, and any "Earlier" ones show what happened since your last turn, oldest first.
+    You operate a Mac for the person who typed the request. You see one app at a time as a list of elements, one per line: id, role, label. You may also get pictures of its windows: "Screen now" is the newest, and any "Earlier" ones show what happened since your last turn, oldest first.
     Answer every message with one JSON object and nothing else, no code fence:
     {"actions":[...],"done":false,"say":"..."}
     Actions, run in order:
     {"tool":"click","id":7} presses an element.
     {"tool":"type_text","id":7,"text":"..."} focuses a text element and types into it. It does not press Return. Without an id it types where the cursor already is.
     {"tool":"click_at","x":640,"y":212,"text":"red brush icon"} clicks a point, in pixels of the "Screen now" picture. text names what is there. Use it only for things you can see that are not in the list.
+    {"tool":"right_click","id":7} opens the menu of an element, or of a point given as x, y and text like click_at.
+    {"tool":"scroll","id":7,"text":"down","amount":3} scrolls over an element, or over a point given as x and y. text is up, down, left or right. amount is 1 to 10; 3 is about half a window.
+    {"tool":"drag","x":10,"y":20,"to_x":200,"to_y":20,"text":"volume slider"} drags between two points of the picture.
+    {"tool":"open_app","text":"Notes"} opens an app or switches to it. It must be the last action in an answer: you then get that app's list and picture.
     {"tool":"press_key","text":"cmd+a"} presses one key, with optional cmd, shift, alt or ctrl. Named keys: return, tab, space, escape, up, down, left, right.
     Labels can be in any language. Add "risky":true to an action that sends, deletes, buys, publishes or is otherwise hard to undo.
     Give each action a "why" of at most six words, in the language of the request, saying what it is for.
@@ -22,6 +26,11 @@ pub struct Action {
     /// A point in the last picture Claude was sent.
     pub x: i64 = -1
     pub y: i64 = -1
+    /// Where a drag ends.
+    pub to_x: i64 = -1
+    pub to_y: i64 = -1
+    /// How far to scroll, 1 to 10.
+    pub amount: i64 = 3
     pub text: str = ""
     /// Claude thinks this is hard to undo. Can only add a question, never remove one.
     pub risky: bool = false
@@ -39,11 +48,28 @@ pub struct Plan {
 pub struct BadPlan { pub why: str }
 
 priv fn read_action(c: std.json.Cursor) -> Action fails { std.json.Bad, BadPlan } {
-    let a = Action { tool: c.field("tool")?.as_str()?, id: c.i64_or("id", -1)?, x: c.i64_or("x", -1)?, y: c.i64_or("y", -1)?, text: c.str_or("text", "")?, risky: c.bool_or("risky", false)?, why: c.str_or("why", "")? }
-    if a.tool != "click" && a.tool != "type_text" && a.tool != "press_key" && a.tool != "click_at" { fail BadPlan { why: "there is no tool called ${a.tool}" } }
-    if a.tool == "click_at" && (a.x < 0 || a.y < 0) { fail BadPlan { why: "click_at needs x and y" } }
-    if a.tool == "click" && a.id < 0 { fail BadPlan { why: "${a.tool} needs an id from the list" } }
-    if a.tool != "click" && a.text.is_empty() { fail BadPlan { why: "${a.tool} needs text" } }
+    let a = Action { tool: c.field("tool")?.as_str()?, id: c.i64_or("id", -1)?, x: c.i64_or("x", -1)?, y: c.i64_or("y", -1)?, to_x: c.i64_or("to_x", -1)?, to_y: c.i64_or("to_y", -1)?, amount: c.i64_or("amount", 3)?, text: c.str_or("text", "")?, risky: c.bool_or("risky", false)?, why: c.str_or("why", "")? }
+    let placed = a.x >= 0 && a.y >= 0
+    let problem = match a.tool {
+        "click" => if a.id < 0 { "click needs an id from the list" } else { "" },
+        "type_text" => if a.text.is_empty() { "type_text needs text" } else { "" },
+        "press_key" => if a.text.is_empty() { "press_key needs text" } else { "" },
+        "open_app" => if a.text.is_empty() { "open_app needs the app's name as text" } else { "" },
+        "click_at" => if !placed || a.text.is_empty() { "click_at needs x, y and text" } else { "" },
+        "right_click" => if a.id < 0 && (!placed || a.text.is_empty()) { "right_click needs an id, or x, y and text" } else { "" },
+        "drag" => if !placed || a.to_x < 0 || a.to_y < 0 || a.text.is_empty() { "drag needs x, y, to_x, to_y and text" } else { "" },
+        "scroll" => if a.id < 0 && !placed {
+            "scroll needs an id, or x and y"
+        } else if a.text != "up" && a.text != "down" && a.text != "left" && a.text != "right" {
+            "scroll needs text to be up, down, left or right"
+        } else if a.amount < 1 || a.amount > 10 {
+            "scroll needs an amount from 1 to 10"
+        } else {
+            ""
+        },
+        _ => "there is no tool called ${a.tool}",
+    }
+    if !problem.is_empty() { fail BadPlan { why: problem.clone() } }
     a
 }
 

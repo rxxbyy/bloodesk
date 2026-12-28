@@ -126,11 +126,11 @@ static void take_frame(CVPixelBufferRef b, CGFloat changed, uint64_t at) {
 @interface BloodeskStream : NSObject <SCStreamOutput, SCStreamDelegate>
 @property SCStream *stream;
 @end
+static BloodeskStream *g_stream; // the one in use; late news from older ones is ignored
 
 @implementation BloodeskStream
 - (void)stream:(SCStream *)s didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
-    (void)s;
-    if (type != SCStreamOutputTypeScreen) return;
+    if (type != SCStreamOutputTypeScreen || s != g_stream.stream) return;
     NSDictionary *info = ((__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sb, NO)).firstObject;
     CVPixelBufferRef b = CMSampleBufferGetImageBuffer(sb);
     if (!b || [info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
@@ -145,16 +145,17 @@ static void take_frame(CVPixelBufferRef b, CGFloat changed, uint64_t at) {
     take_frame(b, dirty ? area : INFINITY, bloodesk_now_ns());
 }
 - (void)stream:(SCStream *)s didStopWithError:(NSError *)e {
-    (void)s; (void)e;
-    dispatch_async(eyes(), ^{ g_state = -1; forget(); });
+    (void)e;
+    dispatch_async(eyes(), ^{ if (g_stream.stream == s) { g_state = -1; forget(); } });
 }
 @end
 
-static BloodeskStream *g_stream;
+void bloodesk_eyes_stop(void);
 
-// Starts watching one app and returns at once. -1 without Screen Recording.
+// Starts watching one app, instead of any other, and returns at once. -1 without Screen Recording.
 int32_t bloodesk_eyes_start(int32_t pid) {
     if (!CGPreflightScreenCaptureAccess()) return -1;
+    bloodesk_eyes_stop();
     dispatch_sync(eyes(), ^{
         forget();
         g_ring = [NSMutableArray array];
@@ -162,7 +163,7 @@ int32_t bloodesk_eyes_start(int32_t pid) {
         g_state = 1;
         g_looked = 0;
     });
-    void (^failed)(void) = ^{ dispatch_async(eyes(), ^{ g_state = -1; }); };
+    void (^failed)(void) = ^{ dispatch_async(eyes(), ^{ if (g_pid == pid) g_state = -1; }); };
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *c, NSError *e) {
         SCRunningApplication *app = nil;
         for (SCRunningApplication *a in c.applications) if (a.processID == pid) app = a;
@@ -191,9 +192,14 @@ int32_t bloodesk_eyes_start(int32_t pid) {
         BloodeskStream *g = [BloodeskStream new];
         g.stream = [[SCStream alloc] initWithFilter:only configuration:k delegate:g];
         NSError *err = nil;
-        dispatch_sync(eyes(), ^{ g_display = display.frame; g_stream = g; });
+        __block BOOL wanted;
+        dispatch_sync(eyes(), ^{
+            wanted = g_pid == pid && g_state == 1; // the agent may have moved on to another app
+            if (wanted) { g_display = display.frame; g_stream = g; }
+        });
+        if (!wanted) return;
         if (![g.stream addStreamOutput:g type:SCStreamOutputTypeScreen sampleHandlerQueue:eyes() error:&err]) { failed(); return; }
-        [g.stream startCaptureWithCompletionHandler:^(NSError *x) { dispatch_async(eyes(), ^{ g_state = x ? -1 : 2; }); }];
+        [g.stream startCaptureWithCompletionHandler:^(NSError *x) { dispatch_async(eyes(), ^{ if (g_stream == g) g_state = x ? -1 : 2; }); }];
     }];
     return 0;
 }
@@ -225,7 +231,8 @@ static void add_image(NSMutableString *s, NSString *title, NSData *jpeg) {
 
 // Writes what happened since the last look as message parts, each followed by a
 // comma: up to three small earlier frames, then the screen now. Returns the
-// bytes written, 0 when there is nothing to see.
+// bytes written, 0 when there is nothing to see, -1 when watching has failed,
+// which happens when the app had no window yet.
 int64_t bloodesk_eyes_frames(uint8_t *out, size_t cap) {
     @autoreleasepool {
         for (int i = 0; i < 100; i++) { // the first frame may still be on its way
@@ -236,6 +243,7 @@ int64_t bloodesk_eyes_frames(uint8_t *out, size_t cap) {
         }
         __block int64_t n = 0;
         dispatch_sync(eyes(), ^{
+            if (g_state == -1) { n = -1; return; }
             if (IsSecureEventInputEnabled()) forget();
             if (!g_now) return;
             uint64_t now = bloodesk_now_ns();

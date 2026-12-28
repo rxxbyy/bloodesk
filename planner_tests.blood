@@ -34,10 +34,12 @@ test "keys and shortcuts" {
     assert bloodesk.keys.parse("Cmd+Shift+Z") == .Some(bloodesk.keys.Chord { code: 6, flags: 0x120000 })
     assert bloodesk.keys.parse("return") == .Some(bloodesk.keys.Chord { code: 36, flags: 0 })
     assert bloodesk.keys.parse("hyper+a") is .None
-    assert bloodesk.gate.key("cmd+a") == bloodesk.gate.Verdict.Allow
-    assert bloodesk.gate.key("cmd+q") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.key("cmd+a", false) == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.key("cmd+q", false) == bloodesk.gate.Verdict.Confirm
     assert bloodesk.gate.click("trash can icon") == bloodesk.gate.Verdict.Confirm
-    assert bloodesk.gate.key("return") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.key("cmd+down", false) == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.key("cmd+down", true) == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.key("return", false) == bloodesk.gate.Verdict.Confirm
 }
 
 test "the first action is ready before the answer ends" {
@@ -70,4 +72,39 @@ test "the smallest thing under a point is found" {
     assert bloodesk.target.at(els, 15, 15) == "Send"
     assert bloodesk.target.at(els, 50, 50) == "Mail"
     assert bloodesk.target.at(els, 200, 5) == ""
+}
+
+test "each tool says what it needs" {
+    for good in [
+        r#"{"tool":"open_app","text":"Notes"}"#, r#"{"tool":"scroll","id":0,"text":"down"}"#, r#"{"tool":"scroll","x":1,"y":2,"text":"up","amount":10}"#,
+        r#"{"tool":"right_click","id":4}"#, r#"{"tool":"right_click","x":1,"y":2,"text":"file"}"#, r#"{"tool":"drag","x":1,"y":2,"to_x":3,"to_y":4,"text":"slider"}"#,
+    ] { assert (try bloodesk.planner.read("{\"actions\":[$good],\"done\":false}")).is_ok() }
+    for bad in [
+        r#"{"tool":"open_app"}"#, r#"{"tool":"scroll","id":0,"text":"sideways"}"#, r#"{"tool":"scroll","text":"up"}"#, r#"{"tool":"scroll","id":0,"text":"up","amount":99}"#,
+        r#"{"tool":"right_click","x":1,"y":2}"#, r#"{"tool":"drag","x":1,"y":2,"to_x":3,"text":"slider"}"#,
+    ] { assert (try bloodesk.planner.read("{\"actions\":[$bad],\"done\":false}")).is_err() }
+}
+
+priv fn installed(bundle: str, shown: str, file: str) -> bloodesk.gate.App {
+    bloodesk.gate.App { bundle: bundle.clone(), shown: shown.clone(), file: file.clone(), path: "" }
+}
+
+test "other apps need a mention or a yes" {
+    assert bloodesk.gate.app(installed("com.apple.Notes", "Notas", "Notes"), "copy this into Notes") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.app(installed("com.apple.Notes", "Notas", "Notes"), "pega esto en notas.") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.app(installed("com.apple.Notes", "Notas", "Notes"), "write this down somewhere") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.app(installed("com.apple.mail", "Mail", "Mail"), "write an email") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.app(installed("com.apple.systempreferences", "Ajustes", "System Settings"), "open System Settings") == bloodesk.gate.Verdict.Confirm
+}
+
+test "some apps are never opened" {
+    assert bloodesk.gate.app(installed("com.apple.Terminal", "Terminal", "Terminal"), "open Terminal") == bloodesk.gate.Verdict.Refuse
+    assert bloodesk.gate.app(installed("com.1password.1password", "1Password", "1Password"), "open 1Password") == bloodesk.gate.Verdict.Refuse
+    assert bloodesk.gate.app(installed("", "Odd", "Odd"), "open Odd") == bloodesk.gate.Verdict.Refuse
+}
+
+test "opening an app is a direct command" {
+    assert bloodesk.command.parse("Open Notes") == bloodesk.command.Command.Open("Notes")
+    assert bloodesk.command.parse("abre Notas") == bloodesk.command.Command.Open("Notas")
+    assert bloodesk.command.parse("abre Notas y escribe hola") == bloodesk.command.Command.Plan("abre Notas y escribe hola")
 }
