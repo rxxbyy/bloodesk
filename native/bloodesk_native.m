@@ -546,12 +546,23 @@ static int g_held, g_reply = -1;
 static NSString *g_note;
 static int g_how; // 0 on purpose, 1 heard, 2 early
 
+// Reads the descriptor directly: a thread waiting inside stdio holds a lock that
+// exit() needs, so a finished request would never close.
 static void read_inbox(void) {
-    char *line = NULL;
-    size_t cap = 0;
-    while (getline(&line, &cap, stdin) > 0) {
+    NSMutableData *got = [NSMutableData data];
+    char part[4096];
+    for (;;) {
         @autoreleasepool {
-            NSString *s = [@(line) stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+            NSRange nl = [got rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, got.length)];
+            if (nl.location == NSNotFound) {
+                ssize_t k = read(STDIN_FILENO, part, sizeof part);
+                if (k < 0 && errno == EINTR) continue;
+                if (k <= 0) break;
+                [got appendBytes:part length:(size_t)k];
+                continue;
+            }
+            NSString *s = [[NSString alloc] initWithData:[got subdataWithRange:NSMakeRange(0, nl.location)] encoding:NSUTF8StringEncoding];
+            [got replaceBytesInRange:NSMakeRange(0, nl.location + 1) withBytes:NULL length:0];
             [g_inbox lock];
             if ([s isEqual:@"y"] || [s isEqual:@"n"]) g_reply = [s isEqual:@"y"];
             else if ([s isEqual:@"hold"]) g_held = 1;
@@ -572,7 +583,6 @@ static void read_inbox(void) {
             [g_inbox unlock];
         }
     }
-    free(line);
     leave(); // the widget is gone
 }
 

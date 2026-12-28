@@ -993,6 +993,9 @@ static NSString *speech_problem(NSError *e) {
     if ([kind isEqual:@"done"] || [kind isEqual:@"error"]) {
         _ended = YES;
         [self endWith:kind text:text];
+        // It should close by itself. If not, it must not block the next request.
+        NSTask *t = _task;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (t.running) [t terminate]; });
         return;
     }
     if ([kind isEqual:@"answered"]) { // by voice, so the question is still showing
@@ -1010,6 +1013,13 @@ static NSString *speech_problem(NSError *e) {
     if (t != _task) return;
     _task = nil;
     _answers = nil;
+    static BOOL again;
+    NSString *next = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_NEXT"]; // for testing: a second request
+    if (next && !again) {
+        again = YES;
+        fprintf(stderr, "closed | ready for the next request\n");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start:next]; });
+    }
     if (_changing) return; // what is being said becomes a new request
     if (!_ended) [self endWith:@"error" text:_stopping ? @"Stopped." : @"Bloodesk ended unexpectedly."];
 }
