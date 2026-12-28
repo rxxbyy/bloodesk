@@ -8,8 +8,8 @@ It is an independent project, inspired by the publicly described idea behind
 products like OpenAI's Skydive. It is not affiliated with OpenAI and contains
 none of its code.
 
-**Status: early prototype.** It has been tried in TextEdit, Preview and
-Calculator, on one Mac
+**Status: early prototype.** It has been tried in TextEdit, Preview,
+Calculator and Brave, on one Mac
 (macOS 27, Spanish). Expect rough edges elsewhere.
 
 ## How it stays fast
@@ -135,9 +135,8 @@ The logic is Blood; the window, drawing and speech are Objective-C.
 ## Not there yet
 
 Refusing real password fields has not been tested live. Live screen recording has
-been tried on one real app, Preview; clicking unlabelled things has only been
-rehearsed on saved pictures, and recording across an app switch and drags planned
-from a picture have not been tried live. The takeover stop is checked before each
+been tried in Preview, and Bloodesk has drawn a simple picture in Brave; both were
+one-off tries. The takeover stop is checked before each
 action, so the one under way finishes first.
 
 Continuous video, corrections while it works, non-US keyboard layouts for
