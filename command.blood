@@ -6,6 +6,8 @@ pub enum Command {
     Click(str)
     Type(str)
     Press(str)
+    /// Open or switch to an app, if there is one by that name.
+    Open(str)
     /// Not a direct command: needs a planner.
     Plan(str)
 }
@@ -30,7 +32,7 @@ priv fn after(s: str, low: str, prefix: str) -> Option<str> {
 /// Anything with several steps goes to the planner whole: half-running
 /// "click Save and then quit" would be worse than being slower.
 priv fn compound(low: str) -> bool {
-    low.contains(" and ") || low.contains(" then ") || low.contains(", ")
+    low.contains(" and ") || low.contains(" then ") || low.contains(", ") || low.contains(" y ") || low.contains(" luego ")
 }
 
 pub fn parse(text: str) -> Command {
@@ -41,5 +43,8 @@ pub fn parse(text: str) -> Command {
     if after(s, low, "click on ") is .Some(t) { return .Click(t.clone()) }
     if after(s, low, "click ") is .Some(t) { return .Click(t.clone()) }
     if after(s, low, "press ") is .Some(t) { return .Press(lower(t)) }
+    for word in ["open ", "switch to ", "abre ", "abrir "] {
+        if after(s, low, word) is .Some(t) { return .Open(t.clone()) }
+    }
     .Plan(s.clone())
 }

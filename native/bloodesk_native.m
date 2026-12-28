@@ -47,7 +47,9 @@ static int has_text(CFTypeRef v) {
     return v && CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetLength(v) > 0;
 }
 
-static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs) {
+// `clip` is the part of the screen the element can show in. A long document says
+// it is as tall as all its text, so its middle can be far outside the window.
+static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs, CGRect clip) {
     if (depth > MAX_DEPTH || g_count >= MAX_ELEMENTS || o->full) return;
     CFArrayRef vals = NULL;
     // One round trip per element instead of one per attribute.
@@ -62,6 +64,13 @@ static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs) {
     CGSize s = CGSizeZero;
     if (CFGetTypeID(pos) == AXValueGetTypeID()) AXValueGetValue(pos, kAXValueCGPointType, &p);
     if (CFGetTypeID(size) == AXValueGetTypeID()) AXValueGetValue(size, kAXValueCGSizeType, &s);
+    CGRect whole = { p, s }, seen = CGRectIntersection(whole, clip);
+    if (!CGRectIsNull(seen) && seen.size.width >= 1 && seen.size.height >= 1) { p = seen.origin; s = seen.size; }
+    if (has_text(role) && s.width > 0 && s.height > 0) {
+        // Menus, sheets and popovers may reach outside what they belong to.
+        if (CFEqual(role, kAXMenuRole) || CFEqual(role, kAXSheetRole) || CFEqual(role, kAXPopoverRole) || CFEqual(role, kAXWindowRole)) clip = whole;
+        else if (CFEqual(role, kAXScrollAreaRole)) clip = (CGRect){ p, s };
+    }
     int secure = has_text(subrole) && CFEqual(subrole, kAXSecureTextFieldSubrole);
     // A password field is listed so it can be focused; its value is never read out.
     CFTypeRef label = has_text(title) ? title : has_text(desc) ? desc : (!secure && has_text(value)) ? value : NULL;
@@ -87,7 +96,7 @@ static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs) {
     }
     if (CFGetTypeID(kids) == CFArrayGetTypeID()) {
         for (CFIndex i = 0; i < CFArrayGetCount(kids); i++) {
-            walk((AXUIElementRef)CFArrayGetValueAtIndex(kids, i), depth + 1, o, attrs);
+            walk((AXUIElementRef)CFArrayGetValueAtIndex(kids, i), depth + 1, o, attrs, clip);
         }
     }
     CFRelease(vals);
@@ -110,7 +119,7 @@ int64_t bloodesk_snapshot(int32_t pid, uint8_t *out, size_t cap) {
         NSArray *attrs = @[ @"AXRole", @"AXTitle", @"AXDescription", @"AXValue", @"AXPosition",
                             @"AXSize", @"AXEnabled", @"AXChildren", @"AXSubrole" ];
         Out o = { out, 0, cap, 0 };
-        walk(app, 0, &o, (__bridge CFArrayRef)attrs);
+        walk(app, 0, &o, (__bridge CFArrayRef)attrs, CGRectInfinite);
         CFRelease(app);
         return (int64_t)o.len;
     }
@@ -129,26 +138,80 @@ int32_t bloodesk_focus(int64_t id) {
 }
 
 // Mouse events are aimed at the screen, so first make sure the target app is
-// what is really under the point. -3 if something else is.
-int32_t bloodesk_click(int32_t pid, int64_t x, int64_t y) {
-    if (!AXIsProcessTrusted()) return -1;
-    CGPoint p = CGPointMake(x, y);
+// what is really under the point.
+static int owns(int32_t pid, CGPoint p) {
     AXUIElementRef sys = AXUIElementCreateSystemWide(), hit = NULL;
     pid_t owner = -1;
-    if (AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &hit) == kAXErrorSuccess && hit) {
+    if (AXUIElementCopyElementAtPosition(sys, (float)p.x, (float)p.y, &hit) == kAXErrorSuccess && hit) {
         AXUIElementGetPid(hit, &owner);
         CFRelease(hit);
     }
     CFRelease(sys);
-    if (owner != pid) return -3;
-    CGEventType steps[] = { kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp };
-    for (int i = 0; i < 3; i++) {
-        CGEventRef e = CGEventCreateMouseEvent(NULL, steps[i], p, kCGMouseButtonLeft);
+    return owner == pid;
+}
+
+static void mouse(CGEventType type, CGPoint p, CGMouseButton button) {
+    CGEventRef e = CGEventCreateMouseEvent(NULL, type, p, button);
+    if (!e) return;
+    CGEventPost(kCGSessionEventTap, e);
+    CFRelease(e);
+}
+
+// -1 no access, -3 another app is under the point.
+int32_t bloodesk_click(int32_t pid, int64_t x, int64_t y, int32_t right) {
+    if (!AXIsProcessTrusted()) return -1;
+    CGPoint p = CGPointMake(x, y);
+    if (!owns(pid, p)) return -3;
+    CGMouseButton b = right ? kCGMouseButtonRight : kCGMouseButtonLeft;
+    mouse(kCGEventMouseMoved, p, b);
+    mouse(right ? kCGEventRightMouseDown : kCGEventLeftMouseDown, p, b);
+    mouse(right ? kCGEventRightMouseUp : kCGEventLeftMouseUp, p, b);
+    return 0;
+}
+
+// Turns the wheel over a point, in pixels: positive dy shows what is below,
+// positive dx what is to the right.
+int32_t bloodesk_scroll(int32_t pid, int64_t x, int64_t y, int64_t dx, int64_t dy) {
+    if (!AXIsProcessTrusted()) return -1;
+    CGPoint p = CGPointMake(x, y);
+    if (!owns(pid, p)) return -3;
+    mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft);
+    const int steps = 10; // small turns, because some apps ignore one big one
+    for (int i = 0; i < steps; i++) {
+        int32_t sy = (int32_t)(dy * (i + 1) / steps - dy * i / steps), sx = (int32_t)(dx * (i + 1) / steps - dx * i / steps);
+        CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, -sy, -sx);
         if (!e) return -2;
+        CGEventSetLocation(e, p);
         CGEventPost(kCGSessionEventTap, e);
         CFRelease(e);
+        usleep(8000);
     }
     return 0;
+}
+
+// Drags from one point to another inside the same app.
+int32_t bloodesk_drag(int32_t pid, int64_t x, int64_t y, int64_t tx, int64_t ty) {
+    if (!AXIsProcessTrusted()) return -1;
+    CGPoint a = CGPointMake(x, y), b = CGPointMake(tx, ty);
+    if (!owns(pid, a) || !owns(pid, b)) return -3;
+    mouse(kCGEventMouseMoved, a, kCGMouseButtonLeft);
+    mouse(kCGEventLeftMouseDown, a, kCGMouseButtonLeft);
+    usleep(60000);
+    const int steps = 24;
+    for (int i = 1; i <= steps; i++) {
+        double t = (double)i / steps;
+        mouse(kCGEventLeftMouseDragged, CGPointMake(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t), kCGMouseButtonLeft);
+        usleep(8000);
+    }
+    usleep(60000);
+    mouse(kCGEventLeftMouseUp, b, kCGMouseButtonLeft);
+    return 0;
+}
+
+// Opens an element's context menu through Accessibility. 0 on success.
+int32_t bloodesk_menu(int64_t id) {
+    if (id < 0 || id >= g_count) return -1;
+    return AXUIElementPerformAction(g_elements[id], CFSTR("AXShowMenu")) == kAXErrorSuccess ? 0 : -2;
 }
 
 // Keyboard events go straight to one app's queue, never to "whatever has
@@ -332,6 +395,83 @@ int32_t bloodesk_pid_of(const uint8_t *name, size_t len) {
                 (file && [file caseInsensitiveCompare:want] == NSOrderedSame)) return a.processIdentifier;
         }
         return -1;
+    }
+}
+
+static BOOL same(NSString *a, NSString *b) {
+    return a.length && [a compare:b options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch] == NSOrderedSame;
+}
+
+// Finds an installed app by the name on screen, which is translated, or its file
+// name, which is not. Writes "bundle id, shown name, file name, path" separated
+// by tabs and returns the bytes written, or -1.
+int64_t bloodesk_app_find(const uint8_t *name, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *want = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
+        if ([want.pathExtension isEqual:@"app"]) want = want.stringByDeletingPathExtension;
+        if (!want.length) return -1;
+        NSMutableArray<NSURL *> *apps = [NSMutableArray array];
+        for (NSRunningApplication *a in NSWorkspace.sharedWorkspace.runningApplications)
+            if (a.activationPolicy == NSApplicationActivationPolicyRegular && a.bundleURL) [apps addObject:a.bundleURL];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        for (NSString *dir in @[ @"/Applications", @"/System/Applications", @"/System/Applications/Utilities", @"/Applications/Utilities", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"] ])
+            for (NSURL *u in [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir] includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil])
+                if ([u.pathExtension isEqual:@"app"]) [apps addObject:u];
+        for (NSURL *u in apps) {
+            NSString *file = u.lastPathComponent.stringByDeletingPathExtension, *shown = nil;
+            MDItemRef item = MDItemCreateWithURL(NULL, (__bridge CFURLRef)u);
+            if (item) {
+                shown = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemDisplayName));
+                CFRelease(item);
+            }
+            if ([shown.pathExtension isEqual:@"app"]) shown = shown.stringByDeletingPathExtension;
+            if (!shown.length) shown = file;
+            if (!same(shown, want) && !same(file, want)) continue;
+            NSString *row = [@[ [NSBundle bundleWithURL:u].bundleIdentifier ?: @"", shown, file, u.path ] componentsJoinedByString:@"\t"];
+            NSData *d = [row dataUsingEncoding:NSUTF8StringEncoding];
+            if (d.length > cap) return -1;
+            memcpy(out, d.bytes, d.length);
+            return (int64_t)d.length;
+        }
+        return -1;
+    }
+}
+
+// Opens an app, or switches to it if it is running. Returns its pid or -1.
+int32_t bloodesk_app_open(const uint8_t *path, size_t len) {
+    @autoreleasepool {
+        NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        if (!p.length) return -1;
+        NSWorkspaceOpenConfiguration *k = [NSWorkspaceOpenConfiguration configuration];
+        k.activates = YES;
+        k.promptsUserIfNeeded = YES;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block pid_t pid = -1;
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:p] configuration:k completionHandler:^(NSRunningApplication *a, NSError *e) {
+            if (a && !e) pid = a.processIdentifier;
+            dispatch_semaphore_signal(done);
+        }];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) return -1;
+        return pid;
+    }
+}
+
+// 1 if the running app has this bundle id.
+int32_t bloodesk_app_is(int32_t pid, const uint8_t *bundle, size_t len) {
+    @autoreleasepool {
+        NSString *b = [[NSString alloc] initWithBytes:bundle length:len encoding:NSUTF8StringEncoding];
+        NSString *is = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier;
+        return b && is && [is caseInsensitiveCompare:b] == NSOrderedSame;
+    }
+}
+
+// The name of a running app as the person sees it.
+int64_t bloodesk_app_name(int32_t pid, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *d = [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].localizedName dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d.length || d.length > cap) return 0;
+        memcpy(out, d.bytes, d.length);
+        return (int64_t)d.length;
     }
 }
 
