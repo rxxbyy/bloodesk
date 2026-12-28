@@ -48,3 +48,53 @@ pub fn parse(text: str) -> Command {
     }
     .Plan(s.clone())
 }
+
+/// What a few spoken words mean by themselves.
+@derive(Copy, Eq, Show)
+pub enum Spoken {
+    Yes
+    No
+    Stop
+    /// Anything longer or less clear.
+    Other
+}
+
+const YES: [str; 22] = [
+    "yes", "yeah", "yep", "sure", "ok", "okay", "go", "ahead", "do", "it", "please",
+    "sí", "si", "claro", "dale", "adelante", "hazlo", "confirmo", "vale", "por", "favor", "acepto",
+]
+/// Words that mean yes even when alone; the rest of YES only go with them.
+const CLEAR_YES: [str; 16] = [
+    "yes", "yeah", "yep", "sure", "ok", "okay", "ahead", "sí", "si", "claro", "dale", "adelante", "hazlo", "confirmo", "vale", "acepto",
+]
+const NO: [str; 6] = ["no", "nope", "nah", "don't", "please", "gracias"]
+const STOP: [str; 10] = ["stop", "cancel", "para", "párate", "detente", "alto", "basta", "cancela", "ya", "now"]
+
+priv fn among(word: str, list: [str]) -> bool {
+    for w in list {
+        if w == word { return true }
+    }
+    false
+}
+
+/// Reads a short answer. Every word has to fit, so "yes but make it red" and
+/// talk that happens to contain a yes are not taken for one.
+pub fn spoken(text: str) -> Spoken {
+    let words: Vec<str> = []
+    let plain = lower(text).replace("Í", "í").replace("Á", "á").replace(",", " ").replace(".", " ").replace("!", " ").replace("¡", " ").replace("?", " ").replace("¿", " ")
+    for w in plain.split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    if words.is_empty() || words.len() > 4 { return .Other }
+    let yes = true
+    let clear = false
+    let no = words[0] == "no" || words[0] == "nope" || words[0] == "nah"
+    let stop = words[0] != "ya" && words[0] != "now"
+    for w in words {
+        if !among(w, YES) { yes = false }
+        if among(w, CLEAR_YES) { clear = true }
+        if !among(w, NO) { no = false }
+        if !among(w, STOP) { stop = false }
+    }
+    if yes && clear { .Yes } else if no { .No } else if stop { .Stop } else { .Other }
+}

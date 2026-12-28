@@ -26,6 +26,35 @@ pub fn click(label: str) -> Verdict {
     .Allow
 }
 
+/// Browsers show pages that anyone can write, so more is asked about there.
+const BROWSERS: [str; 14] = [
+    "com.apple.safari", "com.google.chrome", "com.brave.browser", "org.mozilla.firefox", "com.microsoft.edgemac", "company.thebrowser.browser",
+    "company.thebrowser.dia", "com.operasoftware.opera", "com.vivaldi.vivaldi", "com.duckduckgo.macos.browser", "org.chromium.chromium",
+    "com.kagi.kagimacos", "app.zen-browser.zen", "com.openai.atlas",
+]
+
+pub fn browser(bundle: str) -> bool {
+    let id = bloodesk.command.lower(bundle)
+    for b in BROWSERS {
+        if id.starts_with(b) { return true }
+    }
+    false
+}
+
+const RISKY_ON_PAGES: [str; 24] = [
+    "install", "instalar", "download", "descargar", "allow", "permitir", "accept", "aceptar", "agree", "acepto", "sign in", "log in",
+    "iniciar sesi", "authorize", "autorizar", "subscribe", "suscrib", "checkout", "reply", "responder", "share", "compartir", "upload", "subir",
+]
+
+/// Whether pressing something in a browser needs the person's go-ahead.
+pub fn page(label: str) -> Verdict {
+    let low = bloodesk.command.lower(label)
+    for word in RISKY_ON_PAGES {
+        if low.contains(word) { return .Confirm }
+    }
+    click(label)
+}
+
 /// Bloodesk never types into a password field, and a line break counts as Return.
 pub fn typing(secure: bool, text: str) -> Verdict {
     if secure { .Refuse } else if text.contains("\n") || text.contains("\r") { .Confirm } else { .Allow }

@@ -472,6 +472,15 @@ int32_t bloodesk_app_is(int32_t pid, const uint8_t *bundle, size_t len) {
     }
 }
 
+int64_t bloodesk_app_bundle(int32_t pid, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *d = [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d.length || d.length > cap) return 0;
+        memcpy(out, d.bytes, d.length);
+        return (int64_t)d.length;
+    }
+}
+
 // The name of a running app as the person sees it.
 int64_t bloodesk_app_name(int32_t pid, uint8_t *out, size_t cap) {
     @autoreleasepool {
@@ -528,9 +537,115 @@ static void leave_with_parent(void) {
     if (getppid() != parent || parent == 1) leave(); // it left before we were watching
 }
 
+// What the widget passes on from the person, one line each: "y" or "n" answers a
+// question, "hold" means something is being said, "go TEXT" is a change they made
+// on purpose, "heard TEXT" came from the open microphone, "early TEXT" too but
+// began before the latest question was up, and "drop" means it was nothing.
+static NSCondition *g_inbox;
+static int g_held, g_reply = -1;
+static NSString *g_note;
+static int g_how; // 0 on purpose, 1 heard, 2 early
+
+// Reads the descriptor directly: a thread waiting inside stdio holds a lock that
+// exit() needs, so a finished request would never close.
+static void read_inbox(void) {
+    NSMutableData *got = [NSMutableData data];
+    char part[4096];
+    for (;;) {
+        @autoreleasepool {
+            NSRange nl = [got rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, got.length)];
+            if (nl.location == NSNotFound) {
+                ssize_t k = read(STDIN_FILENO, part, sizeof part);
+                if (k < 0 && errno == EINTR) continue;
+                if (k <= 0) break;
+                [got appendBytes:part length:(size_t)k];
+                continue;
+            }
+            NSString *s = [[NSString alloc] initWithData:[got subdataWithRange:NSMakeRange(0, nl.location)] encoding:NSUTF8StringEncoding];
+            [got replaceBytesInRange:NSMakeRange(0, nl.location + 1) withBytes:NULL length:0];
+            [g_inbox lock];
+            if ([s isEqual:@"y"] || [s isEqual:@"n"]) g_reply = [s isEqual:@"y"];
+            else if ([s isEqual:@"hold"]) g_held = 1;
+            else if ([s isEqual:@"drop"]) g_held = 0;
+            else {
+                NSArray *how = @[ @"go ", @"heard ", @"early " ];
+                for (int i = 0; i < 3; i++) {
+                    if (![s hasPrefix:how[i]]) continue;
+                    NSString *t = [s substringFromIndex:[how[i] length]];
+                    // Two things said before either was read belong together, and
+                    // count as the less certain of the two.
+                    g_how = g_note ? MAX(g_how, i) : i;
+                    g_note = g_note ? [NSString stringWithFormat:@"%@. %@", g_note, t] : t;
+                    g_held = 0;
+                }
+            }
+            [g_inbox broadcast];
+            [g_inbox unlock];
+        }
+    }
+    leave(); // the widget is gone
+}
+
+// Waits for the answer to a question: 1 yes, 0 no, 2 something was said, which
+// bloodesk_note has.
+int32_t bloodesk_reply(void) {
+    [g_inbox lock];
+    while (g_reply < 0 && !g_note) [g_inbox wait];
+    int r = g_reply >= 0 ? g_reply : 2;
+    g_reply = -1;
+    [g_inbox unlock];
+    return r;
+}
+
+// Drops an answer given before the question was asked.
+void bloodesk_reply_clear(void) {
+    [g_inbox lock];
+    g_reply = -1;
+    [g_inbox unlock];
+}
+
+// 1 as soon as the person is saying, or has said, something; 0 after `ms`.
+int32_t bloodesk_spoken(int64_t ms) {
+    if (!g_inbox) return 0;
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [g_inbox lock];
+    while (!g_held && !g_note && [g_inbox waitUntilDate:until]) {}
+    int r = g_held || g_note;
+    [g_inbox unlock];
+    return r;
+}
+
+// Copies what the person said, waiting up to `ms` for them to finish, and
+// forgets it if `take` is set. Bytes written, 0 if it was nothing, -1 if they
+// are still going.
+int64_t bloodesk_note(int64_t ms, int32_t take, uint8_t *out, size_t cap) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [g_inbox lock];
+    while (!g_note && g_held && [g_inbox waitUntilDate:until]) {}
+    int going = !g_note && g_held;
+    NSData *d = [g_note dataUsingEncoding:NSUTF8StringEncoding];
+    if (take) g_note = nil;
+    [g_inbox unlock];
+    if (going) return -1;
+    if (!d.length || d.length > cap) return 0;
+    memcpy(out, d.bytes, d.length);
+    return (int64_t)d.length;
+}
+
+// How the latest note came in: 0 on purpose, 1 heard, 2 heard early.
+int32_t bloodesk_note_how(void) {
+    [g_inbox lock];
+    int h = g_how;
+    [g_inbox unlock];
+    return h;
+}
+
 void bloodesk_set_events(int32_t on) {
     g_events = on;
-    if (on) leave_with_parent();
+    if (!on) return;
+    leave_with_parent();
+    g_inbox = [NSCondition new];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ read_inbox(); });
 }
 int32_t bloodesk_events(void) { return g_events; }
 

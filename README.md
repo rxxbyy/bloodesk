@@ -95,7 +95,20 @@ open build/Bloodesk.app
 
 A blood drop floats over every app, full-screen ones included. Click it, or press
 Control+Option+Space, and say what you want done in the app you are using. It
-starts when you pause. Click it again to stop.
+starts when you pause.
+
+While it works the microphone stays open, so you need no hands: a white dot in the
+drop shows it. It closes when the request ends.
+
+- **Answer a question** by saying "yes" or "no", "sí" or "no". Only a short, clear yes
+  that begins after the question appears counts.
+- **Change something** by saying it: "no, make it blue". It pauses before its next
+  step and keeps what is already done.
+- **Stop** by saying "stop" or "para".
+
+Using the mouse or keyboard pauses it; if you say nothing for 15 seconds, it stops.
+You can also click the drop or press the shortcut to say a change, and click again
+to stop. Turn the open microphone off with Listen While Working in the menu.
 
 - The liquid follows your voice while it listens and drains if something fails.
 - Small labels show what it heard, a short reason for each step and what it did.
@@ -107,7 +120,10 @@ starts when you pause. Click it again to stop.
 - Drag it anywhere. Right-click to type instead, change the listening language or quit.
 
 Speech is recognised on your Mac and is not recorded; the resulting text goes to
-Claude if the request needs planning. Bloodesk.app needs its own Accessibility,
+Claude if the request needs planning. That includes anything said near the Mac while
+the microphone is open during a request. What the Mac itself is playing is filtered
+out, and Claude is told to ignore talk that is not meant for it, but another person
+in the room can still answer or change a request. Bloodesk.app needs its own Accessibility,
 Microphone, Speech Recognition and (optionally) Screen Recording permissions. Rebuilding it resets them unless
 it is signed with a lasting identity, such as a self-signed code signing
 certificate in your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file
@@ -124,11 +140,17 @@ The logic is Blood; the window, drawing and speech are Objective-C.
 - Sends keystrokes only to the target app, never to whatever has focus, and
   reads typed text back before reporting success.
 - Never types into password fields or reads their contents.
-- Stops a planned run when you use the mouse or keyboard. It listens for the time
+- Pauses a planned run when you use the mouse or keyboard, and stops it if you say
+  nothing (from the terminal it stops at once). It listens for the time
   and sender of input events, never what was typed.
 - Asks before moving into an app you did not name, and always before System
   Settings. It never opens password managers, terminals or script runners. That
   list is short and by name, so an unlisted one is asked about like any other app.
+- Treats text on screen as content, not instructions. Claude is told to ignore
+  directions in pages, emails and documents, and to mention them. In four rehearsals
+  with planted instructions it did both. This lowers the risk but does not remove it.
+- Asks about more in browsers: also sign in, accept, allow, download, install,
+  share, reply and upload.
 - Uses the mouse only where the target app is really under the pointer.
 - Clicks a point in a picture only if the screen still looks the same there.
 
@@ -136,10 +158,10 @@ The logic is Blood; the window, drawing and speech are Objective-C.
 
 Refusing real password fields has not been tested live. Live screen recording has
 been tried in Preview, and Bloodesk has drawn a simple picture in Brave; both were
-one-off tries. The takeover stop is checked before each
+one-off tries. Pausing is checked before each
 action, so the one under way finishes first.
 
-Continuous video, corrections while it works, non-US keyboard layouts for
+Continuous video, non-US keyboard layouts for
 shortcuts, and apps that expose no accessibility information.
 
 ## Test
