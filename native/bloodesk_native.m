@@ -78,6 +78,13 @@ static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs, CGRect 
     // An empty text field has nothing to show but is still somewhere to type.
     int editable = has_text(role) && (CFEqual(role, kAXTextAreaRole) || CFEqual(role, kAXTextFieldRole) || CFEqual(role, kAXComboBoxRole));
     if (!label && editable && !secure) label = CFSTR("(empty)");
+    // "Subject: Lunch" rather than just "Subject", or what a field holds is lost.
+    NSString *both = nil;
+    if (!secure && label && label != value && has_text(value) && !CFEqual(label, value) &&
+        has_text(role) && (editable || CFEqual(role, kAXStaticTextRole) || CFEqual(role, kAXPopUpButtonRole))) {
+        both = [NSString stringWithFormat:@"%@: %@", (__bridge NSString *)label, (__bridge NSString *)value];
+        label = (__bridge CFTypeRef)both;
+    }
     int checked = CFGetTypeID(value) == CFNumberGetTypeID() && [(__bridge NSNumber *)value intValue] == 1;
 
     if (has_text(role) && s.width > 0 && s.height > 0 && (label || secure)) {
