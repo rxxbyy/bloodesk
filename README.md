@@ -30,6 +30,8 @@ Code, with no API key to set up, or by [another agent you choose](#use-another-a
   what you say next continues the same conversation.
 - **Takes corrections.** "No, I mean the other one" works while it is busy, when it asks
   you something, and after it has finished.
+- **Can wait for its name.** Turn on **Only When Called "Bloodesk"** and it ignores
+  everything else said near the Mac.
 - **Shows you where.** Ask "where do I change this?" and it rings the right button
   without pressing anything, one step at a time.
 - **Works across apps.** It can click, right-click, type, press shortcuts, scroll, drag,
@@ -134,6 +136,24 @@ stops. Clicking the drop during a request lets you say a change, and clicking ag
 it. Right-click to type instead of talking, change the listening language, or turn off
 Keep Listening so it hears one request at a time. Drag the drop anywhere. Reduce Motion
 turns the travelling and typing effects off.
+
+### Only when called
+
+Right-click the drop and turn on **Only When Called "Bloodesk"** to keep it out of other
+conversations. It is off by default. While it is on:
+
+- Start with the name: "Bloodesk, make it bold". Or say "Bloodesk", pause, and then ask
+  within eight seconds. Clicking the drop to start listening counts as calling it, too.
+- A plain yes or no to its question, "stop" while it works, and "stop listening" need no
+  name.
+- Anything else is recognised on your Mac and then dropped. It is not shown, not kept and
+  not sent to Claude.
+
+The name has to come first, after a short pause in the talk. It is an invented word, so
+your Mac will sometimes mishear it, and Bloodesk then ignores you rather than guess. In a
+test with artificial voices it caught 6 of 9 requests in English and 7 of 15 in Spanish,
+and ignored all nine remarks meant for someone else. It has not been measured with real
+voices.
 
 ## Show me how
 
@@ -276,8 +296,9 @@ with what it gets is up to its maker, unless its model runs on your Mac.
   request needs planning. **That includes anything said near the Mac for as long as it is
   listening**, and each thing heard uses some of your plan. Sound the Mac itself is
   playing is filtered out and Claude is told to ignore talk not meant for it, but another
-  person in the room can still answer, change or start a request. Stop the listening
-  before calls and private talk.
+  person in the room can still answer, change or start a request. Turn on
+  [Only When Called](#only-when-called), or stop the listening before calls and private
+  talk.
 - **Labels and visible text** of the target app go to Claude with each planned step. When
   a request moves to another app, that app becomes the target.
 - **Pictures** of the target app's windows, and only that app's, go too if you allow
