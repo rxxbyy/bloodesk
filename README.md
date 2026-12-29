@@ -342,6 +342,9 @@ with what it gets is up to its maker, unless its model runs on your Mac.
   of the name is enough: "open FL Studio" finds FL Studio 2026. It
   never opens password managers, terminals or script runners. That list is short and by
   name, so an unlisted one is asked about like any other app.
+- Leaves a point alone if the picture there changed since Claude saw it. Something that
+  never stops moving, like a video, is clicked only if the point is still on the same
+  labelled thing.
 - Never types into password fields or reads their contents.
 - Sends keystrokes only to the target app, never to whatever has focus, and reads typed
   text back before reporting success.

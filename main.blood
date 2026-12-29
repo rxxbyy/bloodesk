@@ -7,6 +7,10 @@ pub extern service Native {
     fn press(id: i64) -> i32 = "bloodesk_press";
     fn focus(id: i64) -> i32 = "bloodesk_focus";
     fn click(pid: i32, x: i64, y: i64, right: i32) -> i32 = "bloodesk_click";
+    fn on_page(id: i64) -> i32 = "bloodesk_on_page";
+    fn hits(pid: i32, id: i64, x: i64, y: i64) -> i32 = "bloodesk_hits";
+    fn click_in_page(pid: i32, id: i64, x: i64, y: i64) -> i32 = "bloodesk_click_in_page";
+    fn eyes_moving(x: i64, y: i64) -> i32 = "bloodesk_eyes_moving";
     fn reach(pid: i32, x: i64, y: i64) = "bloodesk_reach";
     fn place(pid: i32, id: i64, x: i64, y: i64, w: i64, h: i64, mut out: [u8]) -> i64 = "bloodesk_place";
     fn step(ms: i64) -> i32 = "bloodesk_step";
@@ -152,8 +156,12 @@ priv fn press_element(e: bloodesk.screen.Element, pid: i32, yes: bool, risky: bo
     if (risky || risky_label(name, pid)) && !confirmed("Press \"$name\"?", yes)? {
         fail Trouble { message: "The person declined pressing \"$name\"." }
     }
+    if Native.front() == pid && Native.click_in_page(pid, e.id, e.center_x(), e.center_y()) == 1 { return "clicked \"$name\"" }
     Native.reach(pid, e.center_x(), e.center_y())
-    if Native.press(e.id) == 0 { return "pressed \"$name\"" }
+    if Native.press(e.id) == 0 {
+        // Pages can take a press and do nothing with it.
+        return if Native.on_page(e.id) == 1 { "pressed \"$name\", which is covered or out of sight, so check that it worked" } else { "pressed \"$name\"" }
+    }
     front(pid)?
     let code = Native.click(pid, e.center_x(), e.center_y(), 0)
     if code == -3 { fail Trouble { message: "\"$name\" is covered by another app, so Bloodesk did not click." } }
@@ -304,6 +312,13 @@ priv fn spot(a: bloodesk.planner.Action, x: i64, y: i64, els: Vec<bloodesk.scree
     at
 }
 
+/// Whether a point looks different only because it is part of something that never stops
+/// moving, and is still part of the same thing.
+priv fn same_video(a: bloodesk.planner.Action, at: Spot, els: Vec<bloodesk.screen.Element>, pid: i32) -> bool needs { Native } {
+    if Native.eyes_check(a.x, a.y) != -2 || Native.eyes_moving(a.x, a.y) != 1 { return false }
+    if bloodesk.target.under(els, at.x, at.y) is .Some(e) { Native.hits(pid, e.id, at.x, at.y) == 1 } else { false }
+}
+
 /// Checked last, because answering a question takes time.
 priv fn unchanged(x: i64, y: i64, name: str) needs { Native } fails { Trouble } {
     if Native.eyes_check(x, y) != 0 { fail Trouble { message: "The screen changed where \"$name\" was, so Bloodesk left it alone. Look again." } }
@@ -318,7 +333,7 @@ priv fn click_point(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element
     let right = a.tool == "right_click"
     let at = spot(a, a.x, a.y, els, pid, if right { "Right-click" } else { "Click" }, yes)?
     front(pid)?
-    unchanged(a.x, a.y, a.text)?
+    if !same_video(a, at, els, pid) { unchanged(a.x, a.y, a.text)? }
     let did = if right { "right-clicked" } else { "clicked" }
     landed(Native.click(pid, at.x, at.y, if right { 1 } else { 0 }), "$did \"${a.text}\"", a.text)?
 }
