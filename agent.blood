@@ -1,0 +1,227 @@
+/// Whoever plans the steps: the person's own `claude` command, or any agent that
+/// speaks the Agent Client Protocol.
+namespace bloodesk.agent
+
+pub struct Unavailable { pub why: str }
+
+const TIMEOUT_NS: u64 = 120_000_000_000
+/// Models on this Mac can take a while to load and to read the screen.
+const PATIENT_NS: u64 = 300_000_000_000
+
+/// One running conversation.
+pub struct Talk {
+    child: std.sys.PipeChild
+    buf: std.bytes.Bytes
+    /// Start of the first line not handled yet.
+    from: u64
+    /// The answer as far as it has been written.
+    text: str
+    pub name: str
+    /// The rest is for ACP agents only.
+    acp: bool
+    folder: str
+    system: str
+    session: str
+    /// The number of the last request sent.
+    sent: i64
+    sees: bool
+    /// Whether it has been given its instructions.
+    told: bool
+    /// Its notes to itself, which some agents report as tools.
+    thoughts: Vec<str>
+}
+
+pub enum Heard {
+    /// The answer so far.
+    Part(str)
+    /// The finished answer.
+    Whole(str)
+}
+
+/// The words of a command, split at spaces.
+pub fn split(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in command.split(" ") {
+        if !w.trim().is_empty() { out.push(w.trim().clone()) }
+    }
+    out
+}
+
+/// What to call the agent a command starts: "opencode" for "npx -y opencode-ai@1 acp".
+pub fn called(command: str) -> str {
+    let words = split(command)
+    let pick = ""
+    for i in 0..words.len() {
+        if pick.is_empty() && !words[i].starts_with("-") && !(i == 0 && (words[i] == "npx" || words[i] == "uvx" || words[i] == "bunx")) { pick = words[i].clone() }
+    }
+    let last = pick.clone()
+    for part in pick.split("/") { last = part.clone() }
+    let name = ""
+    for part in last.split("@") { if name.is_empty() { name = part.clone() } }
+    if name.is_empty() { "The agent" } else { name }
+}
+
+/// Starts whichever planner the person chose and returns at once, so it warms up while
+/// the screen is read. `folder` is an empty one for an ACP agent to work in.
+pub fn start(system: str, folder: str) -> Talk needs { std.sys.Process, std.sys.Env } fails { Unavailable } {
+    let chosen = (std.sys.Env.var("BLOODESK_AGENT") ?? "").trim().clone()
+    let acp = !chosen.is_empty() && chosen != "claude"
+    let name = if acp { called(chosen) } else { "Claude" }
+    let cmd = if acp { caged(split(chosen), folder)? } else { bloodesk.claude.command(system) }
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail Unavailable { why: if acp { "Could not start $name." } else { "Could not start the claude command. Install Claude Code, then run: claude auth login" } } }
+    let t = Talk { child: child, buf: std.bytes.Bytes.new(), from: 0, text: "", name: name, acp: acp, folder: folder.clone(), system: system.clone(), session: "", sent: 1, sees: false, told: false, thoughts: [] }
+    if acp {
+        let hello = try send(mut t, bloodesk.acp.hello())
+        if hello is .Err(e) {
+            let why = e.why.clone()
+            stop(t)
+            fail Unavailable { why: why }
+        }
+    }
+    t
+}
+
+priv fn caged(words: Vec<str>, folder: str) -> std.sys.Command needs { std.sys.Env } fails { Unavailable } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() || home.contains("\"") || home.contains("\\") { fail Unavailable { why: "Bloodesk could not work out your home folder, so it did not start the agent." } }
+    let cmd = std.sys.command("/usr/bin/sandbox-exec")
+    // ACP has no way to turn an agent's tools off, but OpenCode does; others ignore these.
+    // Without tools to describe, it also has far less to read before it answers.
+    cmd.args = ["-p", bloodesk.acp.cage(home), "/usr/bin/env", "OPENCODE_PERMISSION={\"*\":\"deny\"}", "OPENCODE_DISABLE_CLAUDE_CODE=1"]
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.cwd = folder.clone()
+    // Its environment is passed on whole: each agent has settings of its own.
+    cmd
+}
+
+pub fn stop(move t: Talk) needs { std.sys.Process } { t.child.abort() }
+
+priv fn send(mut t: Talk, line: str) needs { std.sys.Process } fails { Unavailable } {
+    t.child.write_all(std.bytes.of_str(line)) catch { _ => fail Unavailable { why: closed(t) } }
+}
+
+priv fn closed(t: Talk) -> str {
+    if t.acp { "${t.name} closed early. Check that it is installed, speaks ACP and is signed in." } else { "The claude command closed early. Try: claude auth status" }
+}
+
+/// Waits for one whole line.
+priv fn line(mut t: Talk) -> std.bytes.Bytes needs { std.sys.Process } fails { Unavailable } {
+    let seen = t.from
+    loop {
+        for i in seen..t.buf.len() {
+            if t.buf.byte(i) != '\n' { continue }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(t.buf.view_range(t.from, i))
+            t.from = i + 1
+            return out
+        }
+        if t.from == t.buf.len() {
+            t.buf.clear()
+            t.from = 0
+        }
+        seen = t.buf.len()
+        let n = t.child.read_within(mut t.buf, if t.acp { PATIENT_NS } else { TIMEOUT_NS }) catch { _ => fail Unavailable { why: "${t.name} did not answer in time." } }
+        if n == 0 { fail Unavailable { why: closed(t) } }
+    }
+}
+
+/// The next thing an ACP agent says that matters. Whatever it asks for is turned down
+/// here, and using a tool anyway ends the conversation.
+priv fn next(mut t: Talk) -> bloodesk.acp.Got needs { std.sys.Process } fails { Unavailable } {
+    loop {
+        let l = line(mut t)?
+        if l.len() == 0 { continue }
+        // Some agents print notes among their messages, which are not for Bloodesk.
+        let got = bloodesk.acp.read(l.view_of()) catch { std.json.Bad { .. } => continue }
+        match got {
+            .Nothing => {}
+            .Asks { id, no } => send(mut t, bloodesk.acp.refuse(id, no))?,
+            .Wants(id) => send(mut t, bloodesk.acp.unsupported(id))?,
+            .Tool { id, title, kind, ran } => {
+                if kind == "think" { t.thoughts.push(id.clone()) }
+                let thought = false
+                for k in t.thoughts { if k == id { thought = true } }
+                if ran && !thought { fail Unavailable { why: "${t.name} used a tool of its own${if title.is_empty() { "" } else { " ($title)" }}, so Bloodesk stopped it." } }
+            }
+            .Failed(why) => fail Unavailable { why: "${t.name} could not answer: $why." },
+            .Words(w) => return .Words(w.clone()),
+            .Reply { id, result } => return .Reply { id: id, result: result.clone() },
+        }
+    }
+}
+
+priv fn reply(mut t: Talk, to: i64) -> str needs { std.sys.Process } fails { Unavailable } {
+    loop {
+        if next(mut t)? is .Reply { id, result } {
+            if id == to { return result.clone() }
+        }
+    }
+}
+
+/// Agrees on what the agent can do and opens the conversation.
+priv fn meet(mut t: Talk) needs { std.sys.Process } fails { Unavailable } {
+    let able = reply(mut t, 0)?
+    t.sees = bloodesk.acp.has(able, ["agentCapabilities", "promptCapabilities", "image"])
+    t.told = bloodesk.acp.has(able, ["agentCapabilities", "sessionCapabilities", "systemPrompt"])
+    let system: Option<str> = if t.told { .Some(t.system.clone()) } else { .None }
+    send(mut t, bloodesk.acp.open(t.folder, system))?
+    let opened = reply(mut t, 1)?
+    t.session = bloodesk.acp.session(opened)
+    if t.session.is_empty() { fail Unavailable { why: "${t.name} did not open a conversation." } }
+    if bloodesk.acp.careful(opened) is .Some(mode) {
+        send(mut t, bloodesk.acp.set_mode(t.session, mode))?
+        reply(mut t, 2)?
+    }
+    t.sent = 2
+}
+
+const NO_TOOLS: str = "Do not use any tools of your own, such as reading files or running commands: they are turned off. The actions above are not tools you can call. Write them as JSON in your answer, and Bloodesk carries them out."
+
+pub fn say(mut t: Talk, text: str, pictures: [u8]) needs { std.sys.Process } fails { Unavailable } {
+    t.text = ""
+    if !t.acp {
+        let msg = bloodesk.claude.message(text, pictures)
+        t.child.write_all(msg.view_of()) catch { _ => fail Unavailable { why: closed(t) } }
+        return
+    }
+    let first = t.session.is_empty()
+    if first { meet(mut t)? }
+    let shown = if t.sees { bloodesk.acp.pictures(bloodesk.acp.plain(pictures)) } else { "" }
+    let all = if first { "${if t.told { "" } else { t.system }}\n$NO_TOOLS\n\n$text" } else { text.clone() }
+    t.sent += 1
+    send(mut t, bloodesk.acp.prompt(bloodesk.acp.Prompt { id: t.sent, session: t.session.clone(), text: all, pictures: shown }))?
+}
+
+/// Waits for more of the answer.
+pub fn hear(mut t: Talk) -> Heard needs { std.sys.Process } fails { Unavailable } {
+    if t.acp { return hear_acp(mut t)? }
+    loop {
+        let l = line(mut t)?
+        let got = bloodesk.claude.answer(l.view_of()) catch {
+            bloodesk.claude.Refused { why } => fail Unavailable { why: why.clone() },
+            std.json.Bad { .. } => fail Unavailable { why: "The claude command sent something Bloodesk could not read." },
+        }
+        if got is .Some(whole) { return .Whole(whole.clone()) }
+        let more = bloodesk.claude.piece(l.view_of()) catch { _ => fail Unavailable { why: "The claude command sent something Bloodesk could not read." } }
+        if !more.is_empty() {
+            t.text.push(more)
+            return .Part(t.text.clone())
+        }
+    }
+}
+
+priv fn hear_acp(mut t: Talk) -> Heard needs { std.sys.Process } fails { Unavailable } {
+    loop {
+        match next(mut t)? {
+            .Words(w) => {
+                t.text.push(w)
+                return .Part(bloodesk.acp.answer(t.text, false))
+            }
+            .Reply { id, .. } => {
+                if id == t.sent { return .Whole(bloodesk.acp.answer(t.text, true)) }
+            }
+            _ => {}
+        }
+    }
+}

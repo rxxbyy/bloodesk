@@ -158,14 +158,24 @@ static BOOL types(NSString *kind) {
     CGImageRelease(img);
 }
 
+// Labels are drawn 30 times a second, so a style is made once and kept. macOS can fail
+// to hand out a font, which must cost the font and not the app.
 static NSDictionary *text_style(NSString *kind) {
+    static NSMutableDictionary<NSString *, NSDictionary *> *made;
+    if (!made) made = [NSMutableDictionary dictionary];
+    if (made[kind]) return made[kind];
     NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
     BOOL wraps = [@[ @"done", @"error", @"ask", @"heard", @"failed" ] containsObject:kind];
     para.lineBreakMode = wraps ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
     NSColor *c = [kind isEqual:@"did"] ? rgb(0xA2A2A2, 1) : [kind isEqual:@"failed"] || [kind isEqual:@"error"] ? rgb(0xFF7A88, 1) : [kind isEqual:@"ask"] ? rgb(0xFFC45C, 1) : [kind isEqual:@"heard"] ? rgb(0xE3E1DD, 1) : rgb(0xF2F2F2, 1);
     NSFontWeight weight = [kind isEqual:@"ask"] ? NSFontWeightSemibold : NSFontWeightRegular;
     NSFont *f = [NSFont monospacedSystemFontOfSize:11.5 weight:weight];
-    return @{ NSFontAttributeName : f, NSForegroundColorAttributeName : c, NSParagraphStyleAttributeName : para };
+    NSMutableDictionary *style = [NSMutableDictionary dictionary];
+    style[NSFontAttributeName] = f;
+    style[NSForegroundColorAttributeName] = c;
+    style[NSParagraphStyleAttributeName] = para;
+    if (f) made[kind] = style;
+    return style;
 }
 
 static NSString *decorated(Note *n) {
@@ -302,7 +312,8 @@ static NSString *decorated(Note *n) {
             _noRect = NSMakeRect(NSMaxX(_yesRect) + 7, NSMinY(r) + 8, 54, 24);
             [self box:_yesRect fill:rgb(0xC81E37, 1) edge:rgb(0xF4475F, 1)];
             [self box:_noRect fill:rgb(0x131211, 1) edge:rgb(0x4A4643, 1)];
-            NSDictionary *b = @{ NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightSemibold], NSForegroundColorAttributeName : NSColor.whiteColor };
+            NSMutableDictionary *b = [@{ NSForegroundColorAttributeName : NSColor.whiteColor } mutableCopy];
+            b[NSFontAttributeName] = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightSemibold];
             for (int i = 0; i < 2; i++) {
                 NSString *t = i ? @"No" : @"Yes";
                 NSRect br = i ? _noRect : _yesRect;
@@ -332,7 +343,9 @@ static NSString *decorated(Note *n) {
 
 - (void)drawField {
     [self box:self.fieldRect fill:rgb(0x0A0A0A, 1) edge:rgb(0x2A2826, 1)];
-    [@"▸" drawAtPoint:NSMakePoint(NSMinX(self.fieldRect) + 9, NSMinY(self.fieldRect) + 7) withAttributes:@{ NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular], NSForegroundColorAttributeName : rgb(0xE8324C, 1) }];
+    NSMutableDictionary *mark = [@{ NSForegroundColorAttributeName : rgb(0xE8324C, 1) } mutableCopy];
+    mark[NSFontAttributeName] = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    [@"▸" drawAtPoint:NSMakePoint(NSMinX(self.fieldRect) + 9, NSMinY(self.fieldRect) + 7) withAttributes:mark];
 }
 
 - (void)drawRect:(NSRect)dirty {
@@ -384,6 +397,11 @@ static NSString *decorated(Note *n) {
     NSArray *names = @[ @"idle", @"listening", @"thinking", @"working", @"waiting for your answer", @"done", @"stopped" ];
     Note *n = _notes.lastObject;
     return [NSString stringWithFormat:@"Bloodesk, %@%@%@", names[(NSUInteger)_mood], n ? @": " : @"", n ? n.text : @""];
+}
+- (BOOL)accessibilityPerformShowMenu {
+    NSMenu *m = _onMenu ? _onMenu() : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{ [m popUpMenuPositioningItem:nil atLocation:self.dropRect.origin inView:self]; });
+    return m != nil;
 }
 - (BOOL)accessibilityPerformPress { if (_onClick) _onClick(); return YES; }
 @end
@@ -884,6 +902,9 @@ static NSString *speech_problem(NSError *e) {
 
 // Only with permissions already given: a request is no time for a new prompt.
 - (void)openHands {
+    // A test that brings its own words must not hear the room.
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    if (env[@"BLOODESK_WIDGET_SAY"] && !env[@"BLOODESK_WIDGET_SPEAK"]) return;
     if (!Widget.handsFree || !NSBundle.mainBundle.infoDictionary[@"NSSpeechRecognitionUsageDescription"]) return;
     if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) return;
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return;
@@ -1028,7 +1049,9 @@ static NSString *speech_problem(NSError *e) {
     t.arguments = @[ _session ? @"--stay" : @"--events", @"--pid", @(front.processIdentifier).stringValue, @"do", text ];
     // Apps opened from Finder get a bare PATH, which would hide `claude`.
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
-    env[@"PATH"] = [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:%@/.local/bin:%@", NSHomeDirectory(), env[@"PATH"] ?: @"/usr/bin:/bin"];
+    env[@"PATH"] = Widget.path;
+    NSString *planner = [NSUserDefaults.standardUserDefaults stringForKey:@"agent"];
+    if (planner) env[@"BLOODESK_AGENT"] = planner;
     t.environment = env;
     NSPipe *out = [NSPipe pipe], *in = [NSPipe pipe];
     t.standardOutput = out;
@@ -1241,9 +1264,9 @@ static NSString *speech_problem(NSError *e) {
     _view.typingField = YES;
     [self fitWithDropAt:at];
     NSRect box = _view.fieldRect;
-    NSFont *mono = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular];
+    NSFont *mono = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular] ?: [NSFont systemFontOfSize:12.5];
     _field = [[NSTextField alloc] initWithFrame:NSMakeRect(NSMinX(box) + 24, NSMinY(box) + 6, NSWidth(box) - 32, 18)];
-    _field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:_changing ? @"what should I change?" : @"what should I do?" attributes:@{ NSFontAttributeName : mono, NSForegroundColorAttributeName : rgb(0x8A8784, 1) }];
+    _field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:_changing ? @"what should I change?" : @"what should I do?" attributes:mono ? @{ NSFontAttributeName : mono, NSForegroundColorAttributeName : rgb(0x8A8784, 1) } : nil];
     _field.bordered = NO;
     _field.drawsBackground = NO;
     _field.focusRingType = NSFocusRingTypeNone;
@@ -1291,6 +1314,88 @@ static NSString *speech_problem(NSError *e) {
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"language"];
 }
 
+#pragma mark Who plans
+
++ (NSString *)path {
+    NSString *home = NSHomeDirectory();
+    return [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:%@/.local/bin:%@/.opencode/bin:%@/.bun/bin:%@", home, home, home, NSProcessInfo.processInfo.environment[@"PATH"] ?: @"/usr/bin:/bin"];
+}
+
+// Agents known to speak ACP that are on this Mac: name, then command.
++ (NSArray<NSArray<NSString *> *> *)agents {
+    NSArray *known = @[
+        @[ @"Gemini CLI", @"gemini --acp" ], @[ @"OpenCode", @"opencode acp" ], @[ @"GitHub Copilot", @"copilot --acp --stdio" ],
+        @[ @"Codex", @"codex-acp" ], @[ @"Goose", @"goose acp" ], @[ @"Kimi", @"kimi acp" ], @[ @"Auggie", @"auggie --acp" ],
+        @[ @"Junie", @"junie --acp true" ], @[ @"Kiro", @"kiro-cli acp" ], @[ @"Hermes", @"hermes acp" ], @[ @"Grok", @"grok agent stdio" ],
+    ];
+    NSMutableArray *here = [NSMutableArray array];
+    for (NSArray<NSString *> *a in known) {
+        NSString *tool = [a[1] componentsSeparatedByString:@" "][0];
+        for (NSString *dir in [Widget.path componentsSeparatedByString:@":"]) {
+            if (![NSFileManager.defaultManager isExecutableFileAtPath:[dir stringByAppendingPathComponent:tool]]) continue;
+            [here addObject:a];
+            break;
+        }
+    }
+    return here;
+}
+
+- (void)planWith:(NSString *)command named:(NSString *)name {
+    if (self.busy) return;
+    if (command) [NSUserDefaults.standardUserDefaults setObject:command forKey:@"agent"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"agent"];
+    [_task terminate]; // the finished conversation was with the old one
+    _task = nil;
+    _answers = nil;
+    _resting = NO;
+    [self clearNotes];
+    [self say:@"why" text:[NSString stringWithFormat:@"%@ plans from now on", name]];
+    [self clearAfter:4];
+}
+
+- (void)pickAgent:(NSMenuItem *)i { [self planWith:i.representedObject named:i.title]; }
+
+- (void)typeAgent {
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"Which agent should plan?";
+    a.informativeText = @"Type the command that starts it as an ACP agent, such as “opencode acp”. What you say, the target app's text and its pictures will go to that agent.";
+    [a addButtonWithTitle:@"Use It"];
+    [a addButtonWithTitle:@"Cancel"];
+    NSTextField *f = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
+    f.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:@"agent"] ?: @"";
+    a.accessoryView = f;
+    a.window.initialFirstResponder = f;
+    NSRunningApplication *front = self.target;
+    [NSApp activate];
+    BOOL use = [a runModal] == NSAlertFirstButtonReturn;
+    [front activateWithOptions:0];
+    NSString *t = [f.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (use && t.length) [self planWith:t named:[NSString stringWithFormat:@"“%@”", t]];
+}
+
+- (NSMenu *)agentMenu {
+    NSMenu *m = [NSMenu new];
+    m.autoenablesItems = NO;
+    NSString *now = [NSUserDefaults.standardUserDefaults stringForKey:@"agent"];
+    NSMutableArray *all = [@[ @[ @"Claude Code" ] ] mutableCopy];
+    [all addObjectsFromArray:Widget.agents];
+    BOOL listed = now == nil;
+    for (NSArray *a in all) if (a.count > 1 && [now isEqual:a[1]]) listed = YES;
+    if (!listed) [all addObject:@[ now, now ]];
+    for (NSArray *a in all) {
+        NSMenuItem *i = [m addItemWithTitle:a[0] action:@selector(pickAgent:) keyEquivalent:@""];
+        i.target = self;
+        i.representedObject = a.count > 1 ? a[1] : nil;
+        i.state = (a.count > 1 ? [now isEqual:a[1]] : now == nil) ? NSControlStateValueOn : NSControlStateValueOff;
+        i.enabled = !self.busy;
+    }
+    [m addItem:NSMenuItem.separatorItem];
+    NSMenuItem *i = [m addItemWithTitle:@"Other ACP Agent…" action:@selector(typeAgent) keyEquivalent:@""];
+    i.target = self;
+    i.enabled = !self.busy;
+    return m;
+}
+
 - (NSMenu *)menu {
     NSMenu *m = [NSMenu new];
     m.autoenablesItems = NO;
@@ -1318,6 +1423,7 @@ static NSString *speech_problem(NSError *e) {
     i.target = self;
     i.state = Widget.handsFree ? NSControlStateValueOn : NSControlStateValueOff;
     [m addItemWithTitle:@"Listen In" action:nil keyEquivalent:@""].submenu = lang;
+    [m addItemWithTitle:@"Plan With" action:nil keyEquivalent:@""].submenu = self.agentMenu;
     [m addItem:NSMenuItem.separatorItem];
     i = [m addItemWithTitle:@"Quit Bloodesk" action:@selector(terminate:) keyEquivalent:@""];
     i.target = NSApp;

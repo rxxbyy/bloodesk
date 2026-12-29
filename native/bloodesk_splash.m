@@ -17,7 +17,9 @@ typedef struct { float x, y, r; double born; float luck; } Stain;
 + (NSDictionary *)style {
     NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
     p.lineSpacing = 2;
-    return @{ NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightMedium], NSForegroundColorAttributeName : [NSColor colorWithSRGBRed:.95 green:.95 blue:.95 alpha:1], NSParagraphStyleAttributeName : p };
+    NSMutableDictionary *style = [@{ NSForegroundColorAttributeName : [NSColor colorWithSRGBRed:.95 green:.95 blue:.95 alpha:1], NSParagraphStyleAttributeName : p } mutableCopy];
+    style[NSFontAttributeName] = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightMedium];
+    return style;
 }
 + (NSSize)sizeFor:(NSString *)s {
     NSSize z = [s boundingRectWithSize:NSMakeSize(300, 400) options:NSStringDrawingUsesLineFragmentOrigin attributes:self.style].size;

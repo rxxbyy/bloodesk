@@ -37,6 +37,7 @@ pub extern service Native {
     fn note_answer() = "bloodesk_note_answer";
     fn answered_ns() -> u64 = "bloodesk_answered_ns";
     fn secure_input() -> i32 = "bloodesk_secure_input";
+    fn workspace(mut out: [u8]) -> i64 = "bloodesk_workspace";
     fn front() -> i32 = "bloodesk_front";
     fn bring_front(pid: i32) -> i32 = "bloodesk_bring_front";
     fn pid_of(name: [u8]) -> i32 = "bloodesk_pid_of";
@@ -555,17 +556,17 @@ priv fn perform(mut r: Run, a: bloodesk.planner.Action) needs { Native, std.sys.
 
 /// Sends one message and carries out the answer, starting the first action as
 /// soon as it has been written. `.None` when the answer could not be used.
-priv fn turn(mut talk: bloodesk.claude.Talk, mut r: Run, ask: str) -> Option<bloodesk.planner.Plan> needs { Native, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+priv fn turn(mut talk: bloodesk.agent.Talk, mut r: Run, ask: str) -> Option<bloodesk.planner.Plan> needs { Native, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let t0 = Native.now_ns()
     report("think", "Thinking")
     let seen = pictures(r.pid)
-    bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+    bloodesk.agent.say(mut talk, ask, seen.view_of()) catch { bloodesk.agent.Unavailable { why } => fail Trouble { message: why.clone() } }
     r.log = ""
     r.clean = true
     r.shown = false
     let begun = false
     loop {
-        let heard = bloodesk.claude.hear(mut talk) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+        let heard = bloodesk.agent.hear(mut talk) catch { bloodesk.agent.Unavailable { why } => fail Trouble { message: why.clone() } }
         match heard {
             .Part(text) => {
                 if !begun && bloodesk.planner.first(text) is .Some(a) {
@@ -594,8 +595,12 @@ priv fn turn(mut talk: bloodesk.claude.Talk, mut r: Run, ask: str) -> Option<blo
     }
 }
 
-priv fn wake() -> bloodesk.claude.Talk needs { std.sys.Env, std.sys.Process } fails { Trouble } {
-    bloodesk.claude.start(bloodesk.planner.SYSTEM) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+priv fn wake() -> bloodesk.agent.Talk needs { Native, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let raw: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let n = Native.workspace(mut raw)
+    if n <= 0 { fail Trouble { message: "Bloodesk could not make a temporary folder." } }
+    let folder = std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) catch { _ => fail Trouble { message: "Bloodesk could not make a temporary folder." } }
+    bloodesk.agent.start(bloodesk.planner.SYSTEM, folder) catch { bloodesk.agent.Unavailable { why } => fail Trouble { message: why.clone() } }
 }
 
 /// How long a finished conversation waits for more before it is let go.
@@ -636,7 +641,7 @@ priv fn rest(mut r: Run, outcome: str) -> bool needs { Native } fails { Trouble 
 }
 
 /// `talks` holds the conversation in use and, near its end, the next one warming up.
-priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
+priv fn steps(mut talks: Vec<bloodesk.agent.Talk>, goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
     let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true, goal: goal.clone(), home: pid, agreed: [], said: "", overheard: "", paused: false, guiding: false, shown: false }
     let ask = "Request: $goal\n\nApp: ${app_name(r.pid)}\nScreen:\n${bloodesk.planner.describe(r.els)}"
     let history = ""
@@ -666,7 +671,7 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
             }
         } else {
             muddled += 1
-            if muddled == 2 { fail Trouble { message: "Claude's answer did not make sense twice, so Bloodesk stopped." } }
+            if muddled == 2 { fail Trouble { message: "${talks[0].name}'s answer did not make sense twice, so Bloodesk stopped." } }
         }
         history.push(r.log)
         Native.eyes_settle(1000)
@@ -676,8 +681,8 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
         r.said = ""
         if n % FRESH_AFTER == FRESH_AFTER - 1 { talks.push(wake()?) }
         if n % FRESH_AFTER == 0 {
-            let old = talks.swap_remove(0) catch { _ => fail Trouble { message: "Bloodesk lost its conversation with Claude." } }
-            bloodesk.claude.stop(old)
+            let old = talks.swap_remove(0) catch { _ => fail Trouble { message: "Bloodesk lost its conversation." } }
+            bloodesk.agent.stop(old)
             ask = "Request: ${r.goal}${r.overheard}\n\nDone so far:\n$history\nScreen now:\n$now"
         }
     }
@@ -687,11 +692,11 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
 priv fn plan(goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
     if Native.permissions() & 1 == 0 { fail Trouble { message: NEEDS_ACCESS.clone() } }
     if Native.watch_person() != 0 { report("time", "could not listen for your input directly, so Bloodesk may stop early") }
-    let talks: Vec<bloodesk.claude.Talk> = [wake()?]
+    let talks: Vec<bloodesk.agent.Talk> = [wake()?]
     if Native.eyes_start(pid) != 0 { report("time", "no Screen Recording access, so working from labels alone") }
     let res = try steps(mut talks, goal, pid, yes)
     Native.eyes_stop()
-    for t in move talks { bloodesk.claude.stop(t) }
+    for t in move talks { bloodesk.agent.stop(t) }
     match res {
         .Ok(m) => m.clone(),
         .Err(t) => fail Trouble { message: t.message.clone() },
@@ -699,13 +704,13 @@ priv fn plan(goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdi
 }
 
 /// Waits for a whole plan and runs none of it.
-priv fn only_plan(mut talk: bloodesk.claude.Talk, ask: str) -> bloodesk.planner.Plan needs { Native, std.sys.Process } fails { Trouble } {
+priv fn only_plan(mut talk: bloodesk.agent.Talk, ask: str) -> bloodesk.planner.Plan needs { Native, std.sys.Process } fails { Trouble } {
     let t0 = Native.now_ns()
     let seen = pictures(0)
-    bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+    bloodesk.agent.say(mut talk, ask, seen.view_of()) catch { bloodesk.agent.Unavailable { why } => fail Trouble { message: why.clone() } }
     let begun = false
     loop {
-        let heard = bloodesk.claude.hear(mut talk) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
+        let heard = bloodesk.agent.hear(mut talk) catch { bloodesk.agent.Unavailable { why } => fail Trouble { message: why.clone() } }
         match heard {
             .Part(text) => {
                 if !begun && bloodesk.planner.first(text) is .Some(_) {
@@ -715,7 +720,7 @@ priv fn only_plan(mut talk: bloodesk.claude.Talk, ask: str) -> bloodesk.planner.
             }
             .Whole(text) => {
                 report("time", "whole answer after ${(Native.now_ns() - t0) / 1_000_000} ms")
-                return bloodesk.planner.read(text) catch { bloodesk.planner.BadPlan { why } => fail Trouble { message: "Claude's answer could not be used: $why" } }
+                return bloodesk.planner.read(text) catch { bloodesk.planner.BadPlan { why } => fail Trouble { message: "${talk.name}'s answer could not be used: $why" } }
             }
         }
     }
@@ -728,7 +733,7 @@ priv fn rehearse(goal: str) -> str needs { Native, std.sys.Stdio, std.sys.Env, s
     let els = bloodesk.screen.parse(text) catch { bloodesk.screen.BadRecord { line } => fail Trouble { message: "Bad screen record: $line" } }
     let talk = wake()?
     let res = try only_plan(mut talk, "Request: $goal\n\nScreen:\n${bloodesk.planner.describe(els)}")
-    bloodesk.claude.stop(talk)
+    bloodesk.agent.stop(talk)
     match res {
         .Err(t) => fail Trouble { message: t.message.clone() },
         .Ok(p) => {

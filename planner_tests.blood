@@ -129,3 +129,61 @@ test "showing needs a place and words, and comes last" {
     assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"show","text":"Here"}],"done":false}"#)).is_err()
     assert (try bloodesk.planner.read(r#"{"actions":[{"tool":"show","id":7,"text":"Here"},{"tool":"click","id":7}],"done":false}"#)).is_err()
 }
+
+test "an ACP agent's messages" {
+    let words = bloodesk.acp.read(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ab\"}}}}")?
+    assert words is .Words("ab")
+    assert bloodesk.acp.read(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")? is .Reply { id: 3, .. }
+    assert bloodesk.acp.read(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"auth\"}}")? is .Failed(_)
+    assert bloodesk.acp.read(b"{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"fs/read_text_file\",\"params\":{\"path\":\"/a\"}}")? is .Wants("\"x\"")
+    assert bloodesk.acp.read(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[]}}}")? is .Nothing
+}
+
+test "an ACP agent may not use its own tools" {
+    let ask = bloodesk.acp.read(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"optionId\":\"y\",\"name\":\"Reject\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"Allow\",\"kind\":\"reject_once\"}]}}")?
+    assert ask is .Asks { id: "5", no: "n" }
+    assert bloodesk.acp.refuse("5", "n").contains("\"optionId\":\"n\"")
+    assert bloodesk.acp.refuse("5", "").contains("cancelled")
+    assert bloodesk.acp.read(b"{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c\",\"title\":\"ls\",\"status\":\"pending\"}}}")? is .Tool { ran: false, .. }
+    assert bloodesk.acp.read(b"{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c\",\"status\":\"completed\"}}}")? is .Tool { ran: true, .. }
+    assert bloodesk.acp.hello().contains("\"terminal\":false")
+}
+
+test "an ACP agent's abilities and modes" {
+    let r = r#"{"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"systemPrompt":{}}}}"#
+    assert bloodesk.acp.has(r, ["agentCapabilities", "promptCapabilities", "image"])
+    assert !bloodesk.acp.has(r, ["agentCapabilities", "promptCapabilities", "audio"])
+    assert !bloodesk.acp.has(r, ["agentCapabilities", "loadSession"])
+    assert bloodesk.acp.has(r, ["agentCapabilities", "sessionCapabilities", "systemPrompt"])
+    assert bloodesk.acp.careful(r#"{"sessionId":"s","modes":{"currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"read-only"}]}}"#) is .Some(_)
+    assert bloodesk.acp.careful(r#"{"sessionId":"s","modes":{"currentModeId":"ask","availableModes":[{"id":"ask"},{"id":"code"}]}}"#) is .None
+    let set = ""
+    if bloodesk.acp.careful(r#"{"configOptions":[{"id":"model","category":"model","options":[]},{"id":"m","category":"mode","currentValue":"code","options":[{"value":"code"},{"value":"ask"}]}]}"#) is .Some(mode) { set = bloodesk.acp.set_mode("s", mode) }
+    assert set.contains("set_config_option") && set.contains("\"configId\":\"m\",\"value\":\"ask\"")
+    assert bloodesk.acp.session(r#"{"sessionId":"s"}"#) == "s"
+}
+
+test "an answer wrapped in words or fences" {
+    assert bloodesk.acp.answer("Sure:\n```json\n{\"a\":{}}\n```", true) == "{\"a\":{}}"
+    assert bloodesk.acp.answer("Sure: {\"a\":[{}", false) == "{\"a\":[{}"
+    assert bloodesk.acp.answer("Su", false) == ""
+    assert bloodesk.acp.answer("I cannot", true) == "I cannot"
+}
+
+test "pictures and prompts for ACP" {
+    let p = bloodesk.acp.pictures(r#"{"type":"text","text":"Now"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QQ=="}},"#)
+    assert p == r#"{"type":"text","text":"Now"},{"type":"image","mimeType":"image/jpeg","data":"QQ=="},"#
+    let m = bloodesk.acp.prompt(bloodesk.acp.Prompt { id: 3, session: "s", text: "say \"hi\"\nnow", pictures: p })
+    let c = std.json.Cursor.new(std.bytes.of_str(m))
+    let parts = c.field("params")?.field("prompt")?
+    let n: u64 = 0
+    while parts.next_elem()? is .Some(_) { n += 1 }
+    assert n == 3
+}
+
+test "agent commands" {
+    assert bloodesk.agent.split(" opencode   acp ").len() == 2
+    assert bloodesk.agent.called("opencode acp") == "opencode"
+    assert bloodesk.agent.called("/opt/homebrew/bin/gemini --acp") == "gemini"
+    assert bloodesk.agent.called("npx -y some-agent@1.2 acp") == "some-agent"
+}
