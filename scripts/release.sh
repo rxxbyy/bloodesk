@@ -7,10 +7,11 @@
 # Otherwise people must allow it once in System Settings.
 set -eu
 cd "$(dirname "$0")/.."
+version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+grep -q "$version" acp.blood || { echo "acp.blood names another version."; exit 1; }
 blood check
 blood test
 ./scripts/bundle.sh
-version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
 dmg=build/Bloodesk-$version.dmg
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
