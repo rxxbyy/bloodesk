@@ -86,7 +86,9 @@ priv fn caged(words: Vec<str>, folder: str) -> std.sys.Command needs { std.sys.E
     let home = std.sys.Env.var("HOME") ?? ""
     if home.is_empty() || home.contains("\"") || home.contains("\\") { fail Unavailable { why: "Bloodesk could not work out your home folder, so it did not start the agent." } }
     let cmd = std.sys.command("/usr/bin/sandbox-exec")
-    cmd.args = ["-p", bloodesk.acp.cage(home)]
+    // ACP has no way to turn an agent's tools off, but OpenCode does; others ignore these.
+    // Without tools to describe, it also has far less to read before it answers.
+    cmd.args = ["-p", bloodesk.acp.cage(home), "/usr/bin/env", "OPENCODE_PERMISSION={\"*\":\"deny\"}", "OPENCODE_DISABLE_CLAUDE_CODE=1"]
     for w in words { cmd.args.push(w.clone()) }
     cmd.cwd = folder.clone()
     // Its environment is passed on whole: each agent has settings of its own.
@@ -167,8 +169,7 @@ priv fn meet(mut t: Talk) needs { std.sys.Process } fails { Unavailable } {
     let opened = reply(mut t, 1)?
     t.session = bloodesk.acp.session(opened)
     if t.session.is_empty() { fail Unavailable { why: "${t.name} did not open a conversation." } }
-    let mode = bloodesk.acp.careful(opened)
-    if !mode.is_empty() {
+    if bloodesk.acp.careful(opened) is .Some(mode) {
         send(mut t, bloodesk.acp.set_mode(t.session, mode))?
         reply(mut t, 2)?
     }

@@ -94,14 +94,19 @@ agent's own app first. From the terminal, set `BLOODESK_AGENT`:
 BLOODESK_AGENT="opencode acp" ./build/bloodesk --app TextEdit do "make it bold"
 ```
 
-This is new, so expect differences. It has been tried with small stand-in agents, one of
-them in front of a model running on the Mac itself, but not yet with the agents in that
-list. An agent that cannot take pictures works from labels alone, and answers may be
-slower or less exact than Claude's.
+This is new, so expect differences. Of the agents in that list, only OpenCode 1.19.6 has
+been tried, on simple requests in a small practice window. An agent that cannot take
+pictures works from labels alone, and answers may be slower or less exact than Claude's.
+
+**To keep planning on your Mac**, point OpenCode at a local model. With
+`qwen2.5-coder:7b` in [Ollama](https://ollama.com) on an M3, the first action took about
+17 to 29 seconds from a cold start and 3 to 4 seconds after that. A model that small makes
+more mistakes. Give Ollama more room than its usual 4,096 tokens, for example with
+`OLLAMA_CONTEXT_LENGTH=12288`.
 
 ACP agents are made for coding and have tools of their own, which Bloodesk does not want
-used. It offers them no files or terminal, refuses every tool they ask to use, and ends the
-conversation if they report using one anyway. They also run in a macOS sandbox that keeps
+used. It offers them no files or terminal, refuses every tool they ask to use, turns
+OpenCode's own tools off, and ends the conversation if they report using one anyway. They also run in a macOS sandbox that keeps
 them from opening apps, seeing windows, changing files in your home folder apart from
 hidden settings folders, and reading Documents, Desktop, Downloads, Pictures, Movies,
 iCloud Drive, Mail, Messages, Safari and SSH keys. They can still use the network and read
@@ -309,7 +314,7 @@ with what it gets is up to its maker, unless its model runs on your Mac.
 ## Not there yet
 
 - Refusing real password fields has not been tested live.
-- Other agents through ACP have only been tried with stand-ins, not with a released one.
+- Of the other agents, only OpenCode has been tried, and only in a small practice window.
 - Live screen recording has been tried in Preview, and Bloodesk has drawn a simple picture
   in Brave. Both were one-off tries.
 - Pointing things out has been tried in a small practice app only.

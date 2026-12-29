@@ -45,8 +45,11 @@ pub fn open(folder: str, system: Option<str>) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":${json(folder)},\"mcpServers\":[]$extra}}\n"
 }
 
-pub fn set_mode(session: str, mode: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":${json(session)},\"modeId\":${json(mode)}}}\n"
+pub fn set_mode(session: str, mode: Mode) -> str {
+    if !mode.option.is_empty() {
+        return "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${json(session)},\"configId\":${json(mode.option)},\"value\":${json(mode.id)}}}\n"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":${json(session)},\"modeId\":${json(mode.id)}}}\n"
 }
 
 pub struct Prompt {
@@ -95,22 +98,41 @@ pub fn session(result: str) -> str {
     }
 }
 
+/// How an agent is told to ask before it changes anything.
+pub struct Mode {
+    /// The setting that holds the mode, or empty for agents with the older mode list.
+    pub option: str
+    pub id: str
+}
+
 /// The agent's own mode that changes nothing without asking, if it has one it is not in.
-pub fn careful(result: str) -> str {
+pub fn careful(result: str) -> Option<Mode> {
     let found = try careful_in(std.json.Cursor.new(std.bytes.of_str(result)))
     match found {
-        .Ok(mode) => mode.clone(),
-        .Err(_) => "",
+        .Ok(mode) => if mode.id.is_empty() { .None } else { .Some(Mode { option: mode.option.clone(), id: mode.id.clone() }) },
+        .Err(_) => .None,
     }
 }
 
-priv fn careful_in(c: std.json.Cursor) -> str fails { std.json.Bad } {
-    let .Some(modes) = c.opt_field("modes")? else { return "" }
-    let now = modes.str_or("currentModeId", "")?
-    let .Some(list) = modes.opt_field("availableModes")? else { return "" }
+priv fn careful_in(c: std.json.Cursor) -> Mode fails { std.json.Bad } {
+    if c.opt_field("configOptions")? is .Some(found) {
+        let options = found
+        while options.next_elem()? is .Some(o) {
+            if o.str_or("category", "")? != "mode" { continue }
+            let .Some(list) = o.opt_field("options")? else { continue }
+            return Mode { option: o.str_or("id", "")?, id: pick(list, "value", o.str_or("currentValue", "")?)? }
+        }
+    }
+    let .Some(modes) = c.opt_field("modes")? else { return Mode { option: "", id: "" } }
+    let .Some(list) = modes.opt_field("availableModes")? else { return Mode { option: "", id: "" } }
+    Mode { option: "", id: pick(list, "id", modes.str_or("currentModeId", "")?)? }
+}
+
+priv fn pick(list: std.json.Cursor, key: str, now: str) -> str fails { std.json.Bad } {
+    let rest = list
     let best = ""
-    while list.next_elem()? is .Some(m) {
-        let id = m.str_or("id", "")?
+    while rest.next_elem()? is .Some(m) {
+        let id = m.str_or(key, "")?
         if id == "read-only" { best = id } else if id == "ask" && best.is_empty() { best = id }
     }
     if best == now { "" } else { best }

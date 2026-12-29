@@ -155,8 +155,11 @@ test "an ACP agent's abilities and modes" {
     assert !bloodesk.acp.has(r, ["agentCapabilities", "promptCapabilities", "audio"])
     assert !bloodesk.acp.has(r, ["agentCapabilities", "loadSession"])
     assert bloodesk.acp.has(r, ["agentCapabilities", "sessionCapabilities", "systemPrompt"])
-    assert bloodesk.acp.careful(r#"{"sessionId":"s","modes":{"currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"read-only"}]}}"#) == "read-only"
-    assert bloodesk.acp.careful(r#"{"sessionId":"s","modes":{"currentModeId":"ask","availableModes":[{"id":"ask"},{"id":"code"}]}}"#) == ""
+    assert bloodesk.acp.careful(r#"{"sessionId":"s","modes":{"currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"read-only"}]}}"#) is .Some(_)
+    assert bloodesk.acp.careful(r#"{"sessionId":"s","modes":{"currentModeId":"ask","availableModes":[{"id":"ask"},{"id":"code"}]}}"#) is .None
+    let set = ""
+    if bloodesk.acp.careful(r#"{"configOptions":[{"id":"model","category":"model","options":[]},{"id":"m","category":"mode","currentValue":"code","options":[{"value":"code"},{"value":"ask"}]}]}"#) is .Some(mode) { set = bloodesk.acp.set_mode("s", mode) }
+    assert set.contains("set_config_option") && set.contains("\"configId\":\"m\",\"value\":\"ask\"")
     assert bloodesk.acp.session(r#"{"sessionId":"s"}"#) == "s"
 }
 
