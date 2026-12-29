@@ -36,7 +36,7 @@ priv fn json(text: str) -> str {
 
 /// Offers no files and no terminal: Bloodesk does the acting itself.
 pub fn hello() -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodesk\",\"title\":\"Bloodesk\",\"version\":\"0.3.0\"}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodesk\",\"title\":\"Bloodesk\",\"version\":\"0.4.0\"}}}\n"
 }
 
 /// Opens a conversation in `folder`. `system` is left out unless the agent takes one.
