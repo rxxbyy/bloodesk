@@ -9,6 +9,7 @@ set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
 grep -q "$version" acp.blood || { echo "acp.blood names another version."; exit 1; }
+[ -n "${BLOODESK_SIGN_ID:-}" ] || [ -s .signing-identity ] || { echo "No signing identity: people would lose their permissions with every update."; exit 1; }
 blood check
 blood test
 ./scripts/bundle.sh
