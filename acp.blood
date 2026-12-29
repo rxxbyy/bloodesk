@@ -1,0 +1,189 @@
+/// The Agent Client Protocol, https://agentclientprotocol.com: how Bloodesk talks to
+/// planners other than Claude Code. Only writes and reads messages; `agent` runs them.
+namespace bloodesk.acp
+
+/// What one line from an agent means to Bloodesk.
+pub enum Got {
+    /// Progress nobody needs to act on.
+    Nothing
+    /// More of the answer.
+    Words(str)
+    /// The reply to the request with this number, as JSON.
+    Reply { id: i64, result: str }
+    Failed(str)
+    /// A tool of the agent's own. `ran` is false while it only plans to use it.
+    Tool { id: str, title: str, kind: str, ran: bool }
+    /// It asks to use a tool. `id` is the request's, as JSON; `no` is the choice that refuses, or empty.
+    Asks { id: str, no: str }
+    /// It asks for something Bloodesk does not offer, such as reading a file.
+    Wants(str)
+}
+
+/// Bytes as text, or nothing if they are not text.
+pub fn plain(b: [u8]) -> str {
+    let got = try std.text.from_utf8_slice(b)
+    match got {
+        .Ok(t) => t.clone(),
+        .Err(_) => "",
+    }
+}
+
+priv fn json(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, text)
+    plain(b.view_of())
+}
+
+/// Offers no files and no terminal: Bloodesk does the acting itself.
+pub fn hello() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodesk\",\"title\":\"Bloodesk\",\"version\":\"0.1.0\"}}}\n"
+}
+
+/// Opens a conversation in `folder`. `system` is left out unless the agent takes one.
+pub fn open(folder: str, system: Option<str>) -> str {
+    let extra = if system is .Some(s) { ",\"systemPrompt\":{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":${json(s)}}]}" } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":${json(folder)},\"mcpServers\":[]$extra}}\n"
+}
+
+pub fn set_mode(session: str, mode: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":${json(session)},\"modeId\":${json(mode)}}}\n"
+}
+
+pub struct Prompt {
+    pub id: i64
+    pub session: str
+    pub text: str
+    /// Ready-made parts, each followed by a comma, or nothing.
+    pub pictures: str
+}
+
+pub fn prompt(p: Prompt) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${p.id},\"method\":\"session/prompt\",\"params\":{\"sessionId\":${json(p.session)},\"prompt\":[${p.pictures}{\"type\":\"text\",\"text\":${json(p.text)}}]}}\n"
+}
+
+/// Turns down a request to use a tool.
+pub fn refuse(id: str, no: str) -> str {
+    let outcome = if no.is_empty() { "{\"outcome\":\"cancelled\"}" } else { "{\"outcome\":\"selected\",\"optionId\":${json(no)}}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":$outcome}}\n"
+}
+
+pub fn unsupported(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Bloodesk does not offer this\"}}\n"
+}
+
+/// Pictures come ready for Claude; ACP names the same parts differently.
+pub fn pictures(claude: str) -> str {
+    claude.replace("\"source\":{\"type\":\"base64\",\"media_type\":", "\"mimeType\":").replace("\"}},", "\"},")
+}
+
+/// Whether `result` has everything along `path`, and it is not null or false.
+pub fn has(result: str, path: [str]) -> bool {
+    (try has_in(std.json.Cursor.new(std.bytes.of_str(result)), path)) is .Ok(true)
+}
+
+priv fn has_in(c: std.json.Cursor, path: [str]) -> bool fails { std.json.Bad } {
+    if path.len() == 0 { return c.kind()? != std.json.Kind.Bool || c.as_bool()? }
+    let inner = c.opt_field(path[0])?
+    if inner is .Some(i) { has_in(i, path[1..path.len()])? } else { false }
+}
+
+pub fn session(result: str) -> str {
+    let got = try std.json.Cursor.new(std.bytes.of_str(result)).str_or("sessionId", "")
+    match got {
+        .Ok(id) => id.clone(),
+        .Err(_) => "",
+    }
+}
+
+/// The agent's own mode that changes nothing without asking, if it has one it is not in.
+pub fn careful(result: str) -> str {
+    let found = try careful_in(std.json.Cursor.new(std.bytes.of_str(result)))
+    match found {
+        .Ok(mode) => mode.clone(),
+        .Err(_) => "",
+    }
+}
+
+priv fn careful_in(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(modes) = c.opt_field("modes")? else { return "" }
+    let now = modes.str_or("currentModeId", "")?
+    let .Some(list) = modes.opt_field("availableModes")? else { return "" }
+    let best = ""
+    while list.next_elem()? is .Some(m) {
+        let id = m.str_or("id", "")?
+        if id == "read-only" { best = id } else if id == "ask" && best.is_empty() { best = id }
+    }
+    if best == now { "" } else { best }
+}
+
+/// Agents may talk around the answer or fence it, so take what lies between the
+/// outermost braces. While it is still being written there is no last brace yet.
+pub fn answer(text: str, whole: bool) -> str {
+    let b = std.bytes.of_str(text)
+    let from = b.len()
+    let to: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '{' && from == b.len() { from = i }
+        if b[i] == '}' { to = i + 1 }
+    }
+    if from == b.len() { return if whole { text.clone() } else { "" } }
+    if !whole || to <= from { to = b.len() }
+    plain(b[from..to])
+}
+
+pub fn read(line: [u8]) -> Got fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let method = c.str_or("method", "")?
+    let id = if c.opt_field("id")? is .Some(i) { plain(i.raw()?) } else { "" }
+    if method.is_empty() {
+        if c.opt_field("error")? is .Some(e) {
+            if e.i64_or("code", 0)? == -32000 { return .Failed("it needs you to sign in. Open it once in Terminal, sign in and try again") }
+            return .Failed(e.str_or("message", "it gave no reason")?)
+        }
+        let result = if c.opt_field("result")? is .Some(r) { plain(r.raw()?) } else { "{}" }
+        // Bloodesk numbers its requests, so any other id is not a reply to one.
+        let number: Option<i64> = try std.num.parse_i64(id)
+        return match number {
+            .Some(n) => .Reply { id: n, result: result },
+            .None => .Nothing,
+        }
+    }
+    let .Some(params) = c.opt_field("params")? else { return if id.is_empty() { .Nothing } else { .Wants(id) } }
+    if method == "session/request_permission" && !id.is_empty() {
+        let no = ""
+        if params.opt_field("options")? is .Some(found) {
+            let options = found
+            while options.next_elem()? is .Some(o) {
+                if o.str_or("kind", "")? == "reject_once" { no = o.str_or("optionId", "")? }
+            }
+        }
+        return .Asks { id: id, no: no }
+    }
+    if !id.is_empty() { return .Wants(id) }
+    if method != "session/update" { return .Nothing }
+    let .Some(u) = params.opt_field("update")? else { return .Nothing }
+    match u.str_or("sessionUpdate", "")? {
+        "agent_message_chunk" => {
+            let .Some(part) = u.opt_field("content")? else { return .Nothing }
+            .Words(part.str_or("text", "")?)
+        }
+        "tool_call" | "tool_call_update" => {
+            let status = u.str_or("status", "")?
+            .Tool { id: u.str_or("toolCallId", "")?, title: u.str_or("title", "")?, kind: u.str_or("kind", "")?, ran: status == "in_progress" || status == "completed" }
+        }
+        _ => .Nothing,
+    }
+}
+
+/// Rules for macOS's sandbox. ACP agents are coding agents with tools of their own, so
+/// this keeps them out of the person's files, other apps and windows, whatever they try.
+/// They may still reach the network and their own settings, which they need to work.
+pub fn cage(home: str) -> str {
+    "(version 1)(allow default)
+(deny file-write* (subpath \"$home\") (subpath \"/Applications\"))
+(allow file-write* (regex #\"^$home/\\.[^/]+(/|$)\") (subpath \"$home/Library/Caches\"))
+(deny file-write* (regex #\"^$home/\\.(zsh|bash|profile)[^/]*$\"))
+(deny file-read-data file-write* (subpath \"$home/Documents\") (subpath \"$home/Desktop\") (subpath \"$home/Downloads\") (subpath \"$home/Pictures\") (subpath \"$home/Movies\") (subpath \"$home/Library/Mobile Documents\") (subpath \"$home/Library/Safari\") (subpath \"$home/Library/Cookies\") (subpath \"$home/Library/Mail\") (subpath \"$home/Library/Messages\") (subpath \"$home/.ssh\") (subpath \"$home/.aws\") (subpath \"$home/.gnupg\"))
+(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (literal \"/usr/sbin/screencapture\"))
+(deny mach-lookup (global-name \"com.apple.windowserver.active\") (global-name \"com.apple.windowserver\") (global-name \"com.apple.coreservices.appleevents\"))"
+}

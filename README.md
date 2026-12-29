@@ -12,7 +12,7 @@ Bloodesk is a small open source computer-use agent for macOS, written in
 [Blood](https://github.com/anomalyco/blood) with a thin Objective-C layer for the
 system calls. Say what you want done in the app you are using, and it does it, or
 shows you where to do it yourself. Requests are planned by your own signed-in Claude
-Code, so there is no API key to set up.
+Code, with no API key to set up, or by [another agent you choose](#use-another-agent).
 
 <p align="center">
   <img src="docs/assets/show-me.gif" alt="Someone asks where to change the text size. A drop flies to the Format menu, leaves a stain that dries up, and becomes a ring with the words: Click Format to open it." width="760">
@@ -41,6 +41,8 @@ Code, so there is no API key to set up.
 - **Shows its work.** Small labels say what it heard, why it takes each step and what it
   did. A drop travels to wherever it acts.
 - **Speaks English and Spanish**, recognised on your Mac.
+- **Works with other agents** (experimental). Anything that speaks the
+  [Agent Client Protocol](https://agentclientprotocol.com) can do the planning.
 
 ## Get started
 
@@ -80,6 +82,30 @@ your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file called
 `.signing-identity`.
 
 </details>
+
+### Use another agent
+
+Claude Code plans by default. To use a different one, right-click the drop and choose
+**Plan With**. It lists the agents it knows and finds on your Mac, and **Other ACP
+Agent…** takes any command that starts one, such as `opencode acp`. Sign in with that
+agent's own app first. From the terminal, set `BLOODESK_AGENT`:
+
+```sh
+BLOODESK_AGENT="opencode acp" ./build/bloodesk --app TextEdit do "make it bold"
+```
+
+This is new, so expect differences. It has been tried with small stand-in agents, one of
+them in front of a model running on the Mac itself, but not yet with the agents in that
+list. An agent that cannot take pictures works from labels alone, and answers may be
+slower or less exact than Claude's.
+
+ACP agents are made for coding and have tools of their own, which Bloodesk does not want
+used. It offers them no files or terminal, refuses every tool they ask to use, and ends the
+conversation if they report using one anyway. They also run in a macOS sandbox that keeps
+them from opening apps, seeing windows, changing files in your home folder apart from
+hidden settings folders, and reading Documents, Desktop, Downloads, Pictures, Movies,
+iCloud Drive, Mail, Messages, Safari and SSH keys. They can still use the network and read
+other files, so choose an agent you trust.
 
 ## Talk to it
 
@@ -137,7 +163,7 @@ say something. Say "do it for me" at any time and it takes over.
 flowchart TD
     you(["You speak"]) --> text["Speech to text,<br/>on your Mac"]
     text --> look["Read the app's labels<br/>and recent pictures"]
-    look --> claude["Your own Claude Code<br/>plans the next steps"]
+    look --> claude["Your own Claude Code,<br/>or another agent you chose,<br/>plans the next steps"]
     claude --> gate{"Risky?"}
     gate -- no --> act["Click, type, show…"]
     gate -- yes --> ask["Ask you"]
@@ -224,7 +250,7 @@ blood build -o build/bloodesk
 
 macOS asks for Accessibility access for the app you run it from, such as Terminal. Apps
 are found by the name you see or their English file name. `BLOODESK_MODEL` picks another
-model (default `opus`).
+Claude model (default `opus`).
 
 To see a plan without anything being touched, give it a saved screen: ten tab-separated
 fields per line (id, x, y, width, height, enabled, password field, on, role, label). Add
@@ -237,6 +263,9 @@ done=false Pressing Bold now, then I'll check that it worked.
 ```
 
 ## What it sees and sends
+
+Where this says Claude, it means whichever agent you chose to plan. What that agent does
+with what it gets is up to its maker, unless its model runs on your Mac.
 
 - **Speech** is recognised on your Mac and is not recorded. The text goes to Claude when a
   request needs planning. **That includes anything said near the Mac for as long as it is
@@ -280,6 +309,7 @@ done=false Pressing Bold now, then I'll check that it worked.
 ## Not there yet
 
 - Refusing real password fields has not been tested live.
+- Other agents through ACP have only been tried with stand-ins, not with a released one.
 - Live screen recording has been tried in Preview, and Bloodesk has drawn a simple picture
   in Brave. Both were one-off tries.
 - Pointing things out has been tried in a small practice app only.
@@ -302,7 +332,9 @@ blood lint
 | [`main.blood`](main.blood) | The request loop: look, plan, act, ask, show |
 | [`planner.blood`](planner.blood) | What Claude is told and how its answers are read |
 | [`gate.blood`](gate.blood) | What needs your yes, and what is refused |
-| [`claude.blood`](claude.blood) | The conversation with the `claude` command |
+| [`agent.blood`](agent.blood) | The conversation with whichever agent plans |
+| [`claude.blood`](claude.blood) | How the `claude` command is started and read |
+| [`acp.blood`](acp.blood) | Agent Client Protocol messages, and the sandbox for those agents |
 | [`command.blood`](command.blood) | Direct commands and spoken yes, no and stop |
 | [`native/`](native) | Accessibility, screen recording, the drop, speech and drawing |
 

@@ -475,6 +475,20 @@ static pid_t front_pid(void) {
 }
 
 // Pid of the app in front, or -1.
+// An empty folder for an ACP agent to be in, instead of wherever Bloodesk is.
+int64_t bloodesk_workspace(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *d = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bloodesk-agent"];
+        if (![NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions : @0700 } error:nil]) return -1;
+        d = d.stringByResolvingSymlinksInPath;
+        const char *s = d.fileSystemRepresentation;
+        size_t n = strlen(s);
+        if (n > cap) return -1;
+        memcpy(out, s, n);
+        return (int64_t)n;
+    }
+}
+
 int32_t bloodesk_front(void) {
     @autoreleasepool {
         pid_t p = front_pid();
