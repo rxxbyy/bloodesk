@@ -982,7 +982,7 @@ static NSString *speech_problem(NSError *e) {
     if (rest) return rest;
     if (_beganAt < _calledAt + 8) return text;
     if (_view.mood == MoodAsking && only(text, @"yes yeah yep sure ok okay go ahead do it no nope nah don t si claro vale dale adelante hazlo confirmo acepto por favor please gracias")) return text;
-    if (self.busy && only(text, @"blood stop cancel para parate detente alto basta cancela")) return text;
+    if (self.busy && !only(text, @"no") && only(text, @"no blood stop cancel para parate detente alto basta cancela")) return text;
     return nil;
 }
 

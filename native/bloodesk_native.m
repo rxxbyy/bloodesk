@@ -58,7 +58,7 @@ static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs, CGRect 
     CFTypeRef desc = CFArrayGetValueAtIndex(vals, 2), value = CFArrayGetValueAtIndex(vals, 3);
     CFTypeRef pos = CFArrayGetValueAtIndex(vals, 4), size = CFArrayGetValueAtIndex(vals, 5);
     CFTypeRef enabled = CFArrayGetValueAtIndex(vals, 6), kids = CFArrayGetValueAtIndex(vals, 7);
-    CFTypeRef subrole = CFArrayGetValueAtIndex(vals, 8);
+    CFTypeRef subrole = CFArrayGetValueAtIndex(vals, 8), hint = CFArrayGetValueAtIndex(vals, 9);
 
     CGPoint p = CGPointZero;
     CGSize s = CGSizeZero;
@@ -77,6 +77,8 @@ static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs, CGRect 
 
     // An empty text field has nothing to show but is still somewhere to type.
     int editable = has_text(role) && (CFEqual(role, kAXTextAreaRole) || CFEqual(role, kAXTextFieldRole) || CFEqual(role, kAXComboBoxRole));
+    // Many fields on web pages are named only by the grey hint inside them.
+    if (editable && !secure && !has_text(title) && !has_text(desc) && has_text(hint)) label = hint;
     if (!label && editable && !secure) label = CFSTR("(empty)");
     // "Subject: Lunch" rather than just "Subject", or what a field holds is lost.
     NSString *both = nil;
@@ -124,7 +126,7 @@ int64_t bloodesk_snapshot(int32_t pid, uint8_t *out, size_t cap) {
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, 0.25);
         NSArray *attrs = @[ @"AXRole", @"AXTitle", @"AXDescription", @"AXValue", @"AXPosition",
-                            @"AXSize", @"AXEnabled", @"AXChildren", @"AXSubrole" ];
+                            @"AXSize", @"AXEnabled", @"AXChildren", @"AXSubrole", @"AXPlaceholderValue" ];
         Out o = { out, 0, cap, 0 };
         walk(app, 0, &o, (__bridge CFArrayRef)attrs, CGRectInfinite);
         CFRelease(app);
@@ -344,6 +346,13 @@ static void send_key(pid_t pid, CGKeyCode code, uint64_t flags, const unichar *t
     }
 }
 
+static int64_t give(NSString *s, uint8_t *out, size_t cap) {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    if (d.length > cap) return -1;
+    memcpy(out, d.bytes, d.length);
+    return (int64_t)d.length;
+}
+
 static NSString *copy_text(AXUIElementRef el, CFStringRef attr) {
     CFTypeRef v = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &v) != kAXErrorSuccess || !v) return nil;
@@ -353,6 +362,17 @@ static NSString *copy_text(AXUIElementRef el, CFStringRef attr) {
 
 static NSUInteger occurrences(NSString *hay, NSString *needle) {
     return hay.length && needle.length ? [hay componentsSeparatedByString:needle].count - 1 : 0;
+}
+
+static BOOL in_page(AXUIElementRef el) {
+    id up = (__bridge id)el;
+    for (int i = 0; i < 60 && up; i++) {
+        if ([copy_text((__bridge AXUIElementRef)up, kAXRoleAttribute) isEqual:@"AXWebArea"]) return YES;
+        CFTypeRef next = NULL;
+        if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)up, kAXParentAttribute, &next) != kAXErrorSuccess) next = NULL;
+        up = CFBridgingRelease(next);
+    }
+    return NO;
 }
 
 // Types into the app's focused element, then reads it back.
@@ -378,8 +398,9 @@ int32_t bloodesk_type(int32_t pid, const uint8_t *text, size_t len) {
         // themselves would look as if nothing had arrived.
         NSUInteger before = occurrences(copy_text(el, kAXValueAttribute), s), going = occurrences(copy_text(el, kAXSelectedTextAttribute), s);
         before -= MIN(before, going);
-        // Inserting at the selection needs no keystrokes at all.
-        int inserted = AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute, (__bridge CFStringRef)s) == kAXErrorSuccess;
+        // Inserting at the selection needs no keystrokes at all. Chromium says yes to
+        // it inside web pages and then drops the text, so those get keystrokes.
+        int inserted = !in_page(el) && AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute, (__bridge CFStringRef)s) == kAXErrorSuccess;
         int32_t result = 1;
         for (int attempt = inserted ? 0 : 1; attempt < 2; attempt++) {
             if (attempt == 1) {
@@ -475,6 +496,42 @@ static pid_t front_pid(void) {
 }
 
 // Pid of the app in front, or -1.
+// Where the cursor is, for deciding what Return would do: "search" or "address", then
+// a tab and what is typed there. 0 for anything else, a password field included.
+int64_t bloodesk_typing_place(int32_t pid, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementSetMessagingTimeout(app, 0.5);
+        CFTypeRef focused = NULL;
+        AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focused);
+        CFRelease(app);
+        if (err != kAXErrorSuccess || !focused) return 0;
+        id el = CFBridgingRelease(focused);
+        AXUIElementRef e = (__bridge AXUIElementRef)el;
+        NSString *role = copy_text(e, kAXRoleAttribute), *sub = copy_text(e, kAXSubroleAttribute);
+        if (![@[ @"AXTextField", @"AXComboBox", @"AXSearchField" ] containsObject:role ?: @""] || [sub isEqual:@"AXSecureTextField"]) return 0;
+        NSString *value = [[copy_text(e, kAXValueAttribute) ?: @"" componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@" "];
+        BOOL page = NO, bar = NO;
+        id up = el;
+        for (int i = 0; i < 60 && up; i++) {
+            NSString *r = copy_text((__bridge AXUIElementRef)up, kAXRoleAttribute);
+            if ([r isEqual:@"AXWebArea"]) page = YES;
+            if ([r isEqual:@"AXToolbar"]) bar = YES;
+            if ([r isEqual:@"AXSheet"]) return 0;
+            CFTypeRef next = NULL;
+            if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)up, kAXParentAttribute, &next) != kAXErrorSuccess) next = NULL;
+            up = CFBridgingRelease(next);
+        }
+        NSString *place = [sub isEqual:@"AXSearchField"] || [role isEqual:@"AXSearchField"] ? @"search" : nil;
+        for (NSString *k in @[ @"AXTitle", @"AXDescription", @"AXPlaceholderValue" ]) {
+            NSString *t = [copy_text(e, (__bridge CFStringRef)k).lowercaseString stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:nil];
+            if (!page && bar && ([t containsString:@"address"] || [t containsString:@"direccion"])) place = @"address";
+            else if (page && !place && ([t hasPrefix:@"search"] || [t hasPrefix:@"busca"])) place = @"search";
+        }
+        return place ? give([NSString stringWithFormat:@"%@\t%@", place, value], out, cap) : 0;
+    }
+}
+
 // An empty folder for an ACP agent to be in, instead of wherever Bloodesk is.
 int64_t bloodesk_workspace(uint8_t *out, size_t cap) {
     @autoreleasepool {
@@ -548,6 +605,21 @@ static BOOL same(NSString *a, NSString *b) {
 // Finds an installed app by the name on screen, which is translated, or its file
 // name, which is not. Writes "bundle id, shown name, file name, path" separated
 // by tabs and returns the bytes written, or -1.
+// The words of an app's name, plain and without accents. Numbers alone are versions.
+static NSArray<NSString *> *name_words(NSString *s, BOOL numbers) {
+    s = [s.lowercaseString stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:nil];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *w in [s componentsSeparatedByCharactersInSet:NSCharacterSet.alphanumericCharacterSet.invertedSet])
+        if (w.length && (numbers || [w rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound)) [out addObject:w];
+    return out;
+}
+
+static BOOL has_words(NSArray<NSString *> *all, NSArray<NSString *> *some) {
+    return [[NSString stringWithFormat:@" %@ ", [all componentsJoinedByString:@" "]] containsString:[NSString stringWithFormat:@" %@ ", [some componentsJoinedByString:@" "]]];
+}
+
+// Finds an app by its name or a part of it that fits only one app, whatever its
+// version. Otherwise gives similar names, with their length as a negative number.
 int64_t bloodesk_app_find(const uint8_t *name, size_t len, uint8_t *out, size_t cap) {
     @autoreleasepool {
         NSString *want = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
@@ -560,6 +632,7 @@ int64_t bloodesk_app_find(const uint8_t *name, size_t len, uint8_t *out, size_t 
         for (NSString *dir in @[ @"/Applications", @"/System/Applications", @"/System/Applications/Utilities", @"/Applications/Utilities", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"] ])
             for (NSURL *u in [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir] includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil])
                 if ([u.pathExtension isEqual:@"app"]) [apps addObject:u];
+        NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
         for (NSURL *u in apps) {
             NSString *file = u.lastPathComponent.stringByDeletingPathExtension, *shown = nil;
             MDItemRef item = MDItemCreateWithURL(NULL, (__bridge CFURLRef)u);
@@ -569,14 +642,27 @@ int64_t bloodesk_app_find(const uint8_t *name, size_t len, uint8_t *out, size_t 
             }
             if ([shown.pathExtension isEqual:@"app"]) shown = shown.stringByDeletingPathExtension;
             if (!shown.length) shown = file;
-            if (!same(shown, want) && !same(file, want)) continue;
-            NSString *row = [@[ [NSBundle bundleWithURL:u].bundleIdentifier ?: @"", shown, file, u.path ] componentsJoinedByString:@"\t"];
-            NSData *d = [row dataUsingEncoding:NSUTF8StringEncoding];
-            if (d.length > cap) return -1;
-            memcpy(out, d.bytes, d.length);
-            return (int64_t)d.length;
+            NSArray *row = @[ [NSBundle bundleWithURL:u].bundleIdentifier ?: @"", shown, file, u.path ];
+            if (same(shown, want) || same(file, want)) return give([row componentsJoinedByString:@"\t"], out, cap);
+            [rows addObject:row];
         }
-        return -1;
+        NSArray<NSString *> *words = name_words(want, YES), *plain = name_words(want, NO);
+        if (!plain.count) return -1;
+        NSMutableSet *fits = [NSMutableSet set];
+        NSMutableOrderedSet *near = [NSMutableOrderedSet orderedSet];
+        NSArray<NSString *> *best = nil;
+        for (NSArray<NSString *> *row in rows) {
+            NSArray *shown = name_words(row[1], YES), *file = name_words(row[2], YES);
+            NSString *core = [name_words(row[2], NO) componentsJoinedByString:@""];
+            if (has_words(shown, words) || has_words(file, words) || [core isEqual:[plain componentsJoinedByString:@""]]) {
+                [fits addObject:core];
+                if (!best || [row[2] localizedStandardCompare:best[2]] == NSOrderedDescending) best = row; // the newest version
+            }
+            for (NSString *w in plain) if (w.length > 1 && ([shown containsObject:w] || [file containsObject:w]) && near.count < 8) [near addObject:row[1]];
+        }
+        if (fits.count == 1) return give([best componentsJoinedByString:@"\t"], out, cap);
+        int64_t len = near.count ? give([near.array componentsJoinedByString:@", "], out, cap) : -1;
+        return len > 0 ? -len - 1 : -1;
     }
 }
 

@@ -60,10 +60,11 @@ pub fn typing(secure: bool, text: str) -> Verdict {
     if secure { .Refuse } else if text.contains("\n") || text.contains("\r") { .Confirm } else { .Allow }
 }
 
-const SAFE_KEYS: [str; 22] = [
+const SAFE_KEYS: [str; 34] = [
     "tab", "escape", "up", "down", "left", "right", "cmd+a", "cmd+b", "cmd+i", "cmd+u",
     "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+f", "cmd+s", "cmd+n", "cmd+t", "cmd+l", "cmd+shift+z",
-    "cmd+up", "cmd+down",
+    "cmd+up", "cmd+down", "cmd+left", "cmd+right", "alt+left", "alt+right", "shift+tab", "shift+left", "shift+right", "shift+up", "shift+down",
+    "cmd+g", "cmd+shift+t", "ctrl+tab",
 ]
 
 /// Whether a key Claude chose needs the person's go-ahead. Return can send a
@@ -77,6 +78,29 @@ pub fn key(name: str, finder: bool) -> Verdict {
         if low == safe { return .Allow }
     }
     .Confirm
+}
+
+/// Keys macOS keeps for itself. Bloodesk sends keys to one app, so these do nothing.
+pub fn reserved(name: str) -> bool {
+    let low = bloodesk.command.lower(name)
+    low == "cmd+space" || low == "alt+cmd+space" || low == "cmd+alt+space" || low == "cmd+tab" || low == "cmd+shift+tab"
+}
+
+/// Whether Return needs the person's go-ahead, by what the cursor is in: "search",
+/// "address" for a browser's address bar, or anything else. Searching and going to a
+/// site are easy to undo, while elsewhere Return can send or submit.
+pub fn entering(place: str, value: str) -> Verdict {
+    if place == "search" { return .Allow }
+    if place != "address" || value.len() > 300 { return .Confirm }
+    let low = bloodesk.command.lower(value).trim().clone()
+    if low.starts_with("http://") || low.starts_with("https://") { return .Allow }
+    // Other kinds of address can run code, open files or start other apps.
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c == ':' { return if low.starts_with("localhost:") { .Allow } else { .Confirm } }
+        if !letter(c) && c != '+' && c != '-' { return .Allow }
+    }
+    .Allow
 }
 
 /// Apps Bloodesk never opens by itself: they hold passwords or run commands.
@@ -113,6 +137,19 @@ pub struct App {
     pub shown: str
     pub file: str
     pub path: str
+    /// What it was asked for by, which may be only part of its name.
+    pub asked: str = ""
+}
+
+/// An app's name without the version at its end: "FL Studio" for "FL Studio 2026".
+pub fn unnumbered(name: str) -> str {
+    let end = name.len()
+    for i in 0..name.len() {
+        let c = name.byte(name.len() - 1 - i)
+        if !(c >= '0' && c <= '9' || c == '.' || c == ' ') { break }
+        if c == ' ' { end = name.len() - 1 - i }
+    }
+    std.text.from_utf8_slice(std.bytes.of_str(name)[0..end]) ?? name.clone()
 }
 
 /// Whether moving on to another app needs the person's go-ahead. Going where
@@ -124,5 +161,8 @@ pub fn app(a: App, request: str) -> Verdict {
         if id.starts_with(never) { return .Refuse }
     }
     if id == "com.apple.systempreferences" { return .Confirm }
-    if mentions(request, a.shown) || mentions(request, a.file) { .Allow } else { .Confirm }
+    for name in [unnumbered(a.shown), unnumbered(a.file), a.asked.clone()] {
+        if mentions(request, name) { return .Allow }
+    }
+    .Confirm
 }

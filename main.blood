@@ -38,6 +38,7 @@ pub extern service Native {
     fn answered_ns() -> u64 = "bloodesk_answered_ns";
     fn secure_input() -> i32 = "bloodesk_secure_input";
     fn workspace(mut out: [u8]) -> i64 = "bloodesk_workspace";
+    fn typing_place(pid: i32, mut out: [u8]) -> i64 = "bloodesk_typing_place";
     fn front() -> i32 = "bloodesk_front";
     fn bring_front(pid: i32) -> i32 = "bloodesk_bring_front";
     fn pid_of(name: [u8]) -> i32 = "bloodesk_pid_of";
@@ -188,7 +189,27 @@ priv fn find_app(name: str) -> Option<bloodesk.gate.App> needs { Native } {
     if n <= 0 { return .None }
     let f = (std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) ?? "").split("\t")
     if f.len() != 4 { return .None }
-    .Some(bloodesk.gate.App { bundle: f[0].clone(), shown: f[1].clone(), file: f[2].clone(), path: f[3].clone() })
+    .Some(bloodesk.gate.App { bundle: f[0].clone(), shown: f[1].clone(), file: f[2].clone(), path: f[3].clone(), asked: name.clone() })
+}
+
+/// Why an app was not found, with the names of similar ones to choose from.
+priv fn no_app(name: str) -> str needs { Native } {
+    let want = std.bytes.of_str(name)
+    let raw: Vec<u8> = Vec.filled<u8>(8192, 0)
+    let n = Native.app_find(want, mut raw)
+    if n >= -1 { return "There is no app called \"$name\"." }
+    "There is no single app called \"$name\". Similar ones here: ${std.text.from_utf8_slice(raw.view_of()[0..(0 - n).to_u64()]) ?? ""}"
+}
+
+/// Whether Return would only search or go to a site, given where the cursor is.
+priv fn harmless_return(name: str, pid: i32) -> bool needs { Native } {
+    let low = bloodesk.command.lower(name)
+    if low != "return" && low != "enter" { return false }
+    let raw: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let n = Native.typing_place(pid, mut raw)
+    if n <= 0 { return false }
+    let f = (std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) ?? "").split("\t")
+    f.len() == 2 && bloodesk.gate.entering(f[0], f[1]) == bloodesk.gate.Verdict.Allow
 }
 
 priv fn is_app(pid: i32, bundle: str) -> bool needs { Native } {
@@ -354,7 +375,9 @@ priv fn run_action(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>
     if a.tool == "press_key" {
         // Never ask about something that cannot be done anyway.
         if bloodesk.keys.parse(a.text) is .None { fail Trouble { message: "Unknown key \"${a.text}\"." } }
-        if (a.risky || bloodesk.gate.key(a.text, is_app(pid, "com.apple.finder")) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press ${a.text}?", yes)? {
+        if bloodesk.gate.reserved(a.text) { fail Trouble { message: "${a.text} belongs to macOS and does not work from here. To open or switch to an app use open_app: part of its name is enough." } }
+        let unsure = bloodesk.gate.key(a.text, is_app(pid, "com.apple.finder")) == bloodesk.gate.Verdict.Confirm && !harmless_return(a.text, pid)
+        if (a.risky || unsure) && !confirmed("Press ${a.text}?", yes)? {
             fail Trouble { message: "The person declined pressing ${a.text}." }
         }
         return press_key(a.text, pid)?
@@ -497,7 +520,7 @@ priv fn check_in(mut r: Run) needs { Native } fails { Trouble } {
 /// Moves the run to another app. The old list and picture go with the old app,
 /// so nothing planned from them can act on the new one.
 priv fn change_app(mut r: Run, name: str) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
-    let .Some(app) = find_app(name) else { fail Trouble { message: "There is no app called \"$name\"." } }
+    let .Some(app) = find_app(name) else { fail Trouble { message: no_app(name) } }
     // The app the person started in, or already agreed to, needs no question.
     if is_app(r.pid, app.bundle) {
         front(r.pid)?

@@ -313,12 +313,15 @@ with what it gets is up to its maker, unless its model runs on your Mac.
 ## Safety
 
 - Asks before pressing anything labelled like send, delete, pay or submit, and before
-  planned Return, line breaks and any shortcut not on a short safe list. The label list is
+  planned Return, line breaks and any shortcut not on a short safe list. Return goes
+  ahead without asking in a browser's address bar and in search boxes. A web page names
+  its own boxes, so a dishonest one could pass off another box as search. The label list is
   English and Spanish. Claude can flag more in any language, but unlabelled icons can
   still slip through. `--yes` turns the questions off.
 - Asks about more in browsers: also sign in, accept, allow, download, install, share,
   reply and upload.
-- Asks before moving into an app you did not name, and always before System Settings. It
+- Asks before moving into an app you did not name, and always before System Settings. Part
+  of the name is enough: "open FL Studio" finds FL Studio 2026. It
   never opens password managers, terminals or script runners. That list is short and by
   name, so an unlisted one is asked about like any other app.
 - Never types into password fields or reads their contents.

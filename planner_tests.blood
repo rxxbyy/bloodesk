@@ -187,3 +187,34 @@ test "agent commands" {
     assert bloodesk.agent.called("/opt/homebrew/bin/gemini --acp") == "gemini"
     assert bloodesk.agent.called("npx -y some-agent@1.2 acp") == "some-agent"
 }
+
+test "return is free only where it searches or goes to a site" {
+    assert bloodesk.gate.entering("search", "anything: at all") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.entering("address", "youtube.com") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.entering("address", "https://a.com/x?q=1") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.entering("address", "how to sidechain in FL Studio") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.entering("address", "localhost:3000") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.entering("address", " JavaScript:alert(1)") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.entering("address", "file:///etc/hosts") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.entering("address", "facetime:someone") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.entering("", "hello") == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.key("return", false) == bloodesk.gate.Verdict.Confirm
+    assert bloodesk.gate.reserved("Cmd+Space") && !bloodesk.gate.reserved("space")
+}
+
+test "an app's version is not part of its name" {
+    assert bloodesk.gate.unnumbered("FL Studio 2026") == "FL Studio"
+    assert bloodesk.gate.unnumbered("Pages 14.2") == "Pages"
+    assert bloodesk.gate.unnumbered("1Password") == "1Password"
+    assert bloodesk.gate.unnumbered("Notes") == "Notes"
+    assert bloodesk.gate.app(installed("com.image-line.flstudio", "FL Studio 2026", "FL Studio 2026"), "abre fl studio") == bloodesk.gate.Verdict.Allow
+    assert bloodesk.gate.app(installed("com.image-line.flstudio", "FL Studio 2026", "FL Studio 2026"), "abre algo de música") == bloodesk.gate.Verdict.Confirm
+}
+
+test "no, stop is a stop" {
+    assert bloodesk.command.spoken("No detente") == bloodesk.command.Spoken.Stop
+    assert bloodesk.command.spoken("no, stop") == bloodesk.command.Spoken.Stop
+    assert bloodesk.command.spoken("no") == bloodesk.command.Spoken.No
+    assert bloodesk.command.spoken("no ya") != bloodesk.command.Spoken.Stop
+    assert bloodesk.command.spoken("no me refiero a eso") == bloodesk.command.Spoken.Other
+}
