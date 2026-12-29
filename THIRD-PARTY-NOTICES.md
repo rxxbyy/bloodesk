@@ -29,3 +29,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Anton
+
+The letters in `docs/assets/bloodesk.svg` are outlines from the Anton typeface,
+Copyright 2020 The Anton Project Authors (https://github.com/googlefonts/AntonFont),
+licensed under the SIL Open Font License 1.1 (https://openfontlicense.org). The font
+itself is not included.
