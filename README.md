@@ -48,7 +48,7 @@ You need a Mac with Apple silicon, macOS 15 or later, and
 [Claude Code](https://code.claude.com/docs), signed in once with `claude auth login`.
 
 1. Download `Bloodesk-VERSION.dmg` from the
-   [latest release](https://github.com/rxxbyy/bloodesk/releases/latest), open it and drag
+   [newest release](https://github.com/rxxbyy/bloodesk/releases), open it and drag
    Bloodesk to Applications.
 2. Open Bloodesk. macOS blocks it the first time, because this build is not notarized by
    Apple. Go to System Settings > Privacy & Security and choose **Open Anyway**. Only do
