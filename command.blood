@@ -90,11 +90,13 @@ pub fn spoken(text: str) -> Spoken {
     let clear = false
     let no = words[0] == "no" || words[0] == "nope" || words[0] == "nah"
     let stop = words[0] != "ya" && words[0] != "now"
+    // "No, stop" is a stop, but "no" by itself or "no, now" is not.
+    let halts = false
     for w in words {
         if !among(w, YES) { yes = false }
         if among(w, CLEAR_YES) { clear = true }
         if !among(w, NO) { no = false }
-        if !among(w, STOP) { stop = false }
+        if among(w, STOP) { if w != "ya" && w != "now" { halts = true } } else if w != "no" { stop = false }
     }
-    if yes && clear { .Yes } else if no { .No } else if stop { .Stop } else { .Other }
+    if yes && clear { .Yes } else if no { .No } else if stop && halts { .Stop } else { .Other }
 }

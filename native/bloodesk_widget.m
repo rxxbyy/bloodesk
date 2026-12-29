@@ -419,6 +419,7 @@ static NSString *decorated(Note *n) {
 @end
 
 @interface Widget ()
++ (BOOL)byName;
 @property (atomic) SFSpeechAudioBufferRecognitionRequest *request; // the audio thread reads it
 @end
 
@@ -442,6 +443,7 @@ static NSString *decorated(Note *n) {
     BOOL _resting;  // the last request is done and its conversation waits for more
     BOOL _hands;    // the microphone is on for the length of a request
     BOOL _finished; // it has nothing left to do, even if something is being said
+    CFTimeInterval _calledAt; // when it was called by name alone, or clicked
     BOOL _held;     // the request is waiting for the end of what is being said
     CFTimeInterval _beganAt, _askedAt, _stirredAt;
     int _failures;
@@ -518,6 +520,9 @@ static OSStatus on_hotkey(EventHandlerCallRef h, EventRef e, void *me) {
         [me pause];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [me start:change]; });
     });
+    // BLOODESK_WIDGET_HEAR="/a.wav;/b.wav" prints what each recording is heard as, then quits.
+    NSString *files = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_HEAR"];
+    if (files) [self hearFiles:[[files componentsSeparatedByString:@";"] mutableCopy]];
     NSString *test = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"];
     if (test.length) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start:test]; });
 }
@@ -713,6 +718,56 @@ static BOOL ends_listening(NSString *s) {
     return [@[ @"stop listening", @"bloodesk stop listening", @"deja de escuchar", @"deja de escucharme", @"para de escuchar", @"ya no escuches" ] containsObject:p];
 }
 
+// Whether every word of a short remark is one of `words`.
+static BOOL only(NSString *s, NSString *words) {
+    NSArray *known = [words componentsSeparatedByString:@" "];
+    NSUInteger n = 0;
+    for (NSString *w in [plain(s) componentsSeparatedByString:@" "]) {
+        if (!w.length) continue;
+        if (![known containsObject:w]) return NO;
+        n++;
+    }
+    return n > 0 && n <= 4;
+}
+
+// What was said to Bloodesk by name: the words after it, or nil if it was not called.
+// The name is made up, so the usual ways it is misheard count too, the looser ones only
+// after a greeting. Anything else is taken as talk between people.
+static NSString *called(NSString *s) {
+    NSArray *before = [@"hey hi hello ok okay so and oye hola eh ey y hoy voy soy el en a" componentsSeparatedByString:@" "];
+    NSArray *names = [@"bloodesk blooddesk bloodesks blooddesks blodesk bloddesk bluedesk bloodisk blooddisk" componentsSeparatedByString:@" "];
+    NSArray *loose = [@"blood bloodtest blooddes" componentsSeparatedByString:@" "];
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    NSMutableArray<NSValue *> *spots = [NSMutableArray array];
+    [s enumerateSubstringsInRange:NSMakeRange(0, s.length) options:NSStringEnumerationByWords usingBlock:^(NSString *w, NSRange at, NSRange around, BOOL *stop) {
+        (void)around;
+        [words addObject:[plain(w) stringByReplacingOccurrencesOfString:@" " withString:@""]];
+        [spots addObject:[NSValue valueWithRange:at]];
+        *stop = words.count == 6;
+    }];
+    BOOL greeted = NO;
+    for (NSUInteger i = 0; i < words.count && i <= 3; i++) {
+        for (NSUInteger n = 2; n >= 1; n--) {
+            if (i + n > words.count) continue;
+            NSString *name = [[words subarrayWithRange:NSMakeRange(i, n)] componentsJoinedByString:@""];
+            if (![names containsObject:name] && !(greeted && [loose containsObject:name])) continue;
+            NSString *rest = [s substringFromIndex:NSMaxRange(spots[i + n - 1].rangeValue)];
+            NSMutableCharacterSet *edge = [NSCharacterSet.whitespaceAndNewlineCharacterSet mutableCopy];
+            [edge addCharactersInString:@",.:;!?…"];
+            return [rest stringByTrimmingCharactersInSet:edge];
+        }
+        if (![before containsObject:words[i]]) return nil;
+        greeted = greeted || [@[ @"hey", @"oye", @"hola", @"ok", @"okay" ] containsObject:words[i]];
+    }
+    return nil;
+}
+
+// Of the recogniser's guesses, the first that has the name, else its best one.
+static NSString *guess(SFSpeechRecognitionResult *r) {
+    if (Widget.byName) for (SFTranscription *t in r.transcriptions) if (called(t.formattedString)) return t.formattedString;
+    return r.bestTranscription.formattedString;
+}
+
 // Said to nobody in particular, with nothing under way to answer.
 static BOOL filler(NSString *s) {
     NSArray *idle = @[ @"", @"ok", @"okay", @"yes", @"no", @"thanks", @"thank", @"you", @"stop", @"si", @"gracias", @"para", @"ya", @"vale", @"eh", @"mm", @"mmm", @"hmm", @"uh", @"um" ];
@@ -747,6 +802,7 @@ static BOOL filler(NSString *s) {
                     self->_run++;
                     [self clearNotes];
                     [self openMicrophone:YES];
+                    self->_calledAt = CACurrentMediaTime(); // a click calls it too
                     if (!self->_hands) {
                         self->_session = NO;
                         [self endWith:@"error" text:[NSString stringWithFormat:@"Listening could not start in %@. Check the microphone and that Dictation is on for it.", self.language]];
@@ -855,6 +911,7 @@ static NSString *speech_problem(NSError *e) {
     SFSpeechAudioBufferRecognitionRequest *was = self.request, *req = [SFSpeechAudioBufferRecognitionRequest new];
     req.requiresOnDeviceRecognition = YES;
     req.shouldReportPartialResults = YES;
+    req.contextualStrings = @[ @"Bloodesk" ];
     self.request = req;
     [was endAudio];
     [old cancel];
@@ -862,7 +919,7 @@ static NSString *speech_problem(NSError *e) {
     _quietAt = _heardAt = CACurrentMediaTime();
     __weak Widget *me = self;
     _speech = [_recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *e) {
-        NSString *text = r.bestTranscription.formattedString;
+        NSString *text = guess(r);
         dispatch_async(dispatch_get_main_queue(), ^{
             [me heard:text from:req];
             if (e) [me speechFailed:e from:req];
@@ -873,7 +930,21 @@ static NSString *speech_problem(NSError *e) {
 // Hands-free: something was said and then a pause. The request decides what it
 // means; this only says when it began.
 - (void)passOn {
-    NSString *text = [[_heard componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+    NSString *meant = [self meant:_heard];
+    if (!meant.length) {
+        if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SPEAK"]) fprintf(stderr, "%s\n", meant ? "called" : "ignored");
+        if (_held) [self tell:@"drop"];
+        _held = NO;
+        [self listenAfresh];
+        if (!meant) [self rehearse:@"ignored"];
+        if (!meant) { if (!self.busy && [_view.notes.lastObject.kind isEqual:@"heard"]) [self clearAfter:0.5]; return; }
+        _calledAt = CACurrentMediaTime();
+        if (!self.busy) { [self say:@"heard" text:@"Yes?"]; [self clearAfter:8]; }
+        [self rehearse:@"called"];
+        return;
+    }
+    _calledAt = 0;
+    NSString *text = [[meant componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
     BOOL early = _view.mood == MoodAsking && _beganAt < _askedAt + 0.3;
     if (ends_listening(text)) { [self endSession]; return; }
     [self listenAfresh];
@@ -888,6 +959,31 @@ static NSString *speech_problem(NSError *e) {
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", early ? "early" : "passed on", text.UTF8String);
     [self tell:[early ? @"early " : @"heard " stringByAppendingString:text]];
     if (_view.mood == MoodIdle || _view.mood == MoodDone || _view.mood == MoodListening) [self setMood:MoodThinking];
+}
+
+// Only what starts with its name is for Bloodesk.
++ (BOOL)byName { return NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_NAME"] || [NSUserDefaults.standardUserDefaults boolForKey:@"byName"]; }
+
+- (void)switchByName {
+    [NSUserDefaults.standardUserDefaults setBool:!Widget.byName forKey:@"byName"];
+    if (_held) [self tell:@"drop"];
+    _held = NO;
+    _calledAt = 0;
+    if (_hands) [self listenAfresh];
+}
+
+// What an open microphone heard, if it was meant for Bloodesk, without the name.
+// Nil is everything else, which is neither shown nor passed on. An answer to its
+// question and a plain stop need no name, nor does what follows a click or the name
+// alone. An empty string is the name alone.
+- (NSString *)meant:(NSString *)text {
+    if (!Widget.byName || ends_listening(text)) return text;
+    NSString *rest = called(text);
+    if (rest) return rest;
+    if (_beganAt < _calledAt + 8) return text;
+    if (_view.mood == MoodAsking && only(text, @"yes yeah yep sure ok okay go ahead do it no nope nah don t si claro vale dale adelante hazlo confirmo acepto por favor please gracias")) return text;
+    if (self.busy && !only(text, @"no") && only(text, @"no blood stop cancel para parate detente alto basta cancela")) return text;
+    return nil;
 }
 
 + (BOOL)handsFree { return ![NSUserDefaults.standardUserDefaults boolForKey:@"clickToTalk"]; }
@@ -922,6 +1018,8 @@ static NSString *speech_problem(NSError *e) {
     _heardAt = CACurrentMediaTime();
     _failures = 0;
     if (!_hands) { [self say:@"heard" text:text]; return; }
+    text = [self meant:text];
+    if (!text.length) return;
     if (!self.busy) { // show it growing, as nothing else is being shown
         _run++;
         if (![_view.notes.lastObject.kind isEqual:@"heard"]) [self clearNotes];
@@ -1084,6 +1182,26 @@ static NSString *speech_problem(NSError *e) {
         NSRange tab = [s rangeOfString:@"\t"];
         if (s && tab.location != NSNotFound) [self event:[s substringToIndex:tab.location] text:[s substringFromIndex:tab.location + 1]];
     }
+}
+
+- (void)hearFiles:(NSMutableArray<NSString *> *)files {
+    if (!files.count) { [NSApp terminate:nil]; return; }
+    NSString *file = files[0];
+    [files removeObjectAtIndex:0];
+    if (!_recognizer) _recognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:self.language]];
+    SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:[NSURL fileURLWithPath:file]];
+    req.requiresOnDeviceRecognition = YES;
+    req.shouldReportPartialResults = NO;
+    req.contextualStrings = @[ @"Bloodesk" ];
+    _speech = [_recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *e) {
+        if (!e && !r.isFinal) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            fprintf(stderr, "%s | %s\n", file.lastPathComponent.UTF8String, e ? e.localizedDescription.UTF8String : guess(r).UTF8String);
+            NSString *to = called(guess(r));
+            if (Widget.byName && !e) fprintf(stderr, "    %s%s\n", to ? "for Bloodesk: " : "ignored", to ? to.UTF8String : "");
+            [self hearFiles:files];
+        });
+    }];
 }
 
 // For testing: BLOODESK_WIDGET_SPEAK="ask=/a.wav;did=/b.wav" plays each file into
@@ -1422,6 +1540,10 @@ static NSString *speech_problem(NSError *e) {
     i = [m addItemWithTitle:@"Keep Listening" action:@selector(switchHandsFree) keyEquivalent:@""];
     i.target = self;
     i.state = Widget.handsFree ? NSControlStateValueOn : NSControlStateValueOff;
+    i = [m addItemWithTitle:@"Only When Called “Bloodesk”" action:@selector(switchByName) keyEquivalent:@""];
+    i.target = self;
+    i.state = Widget.byName ? NSControlStateValueOn : NSControlStateValueOff;
+    i.enabled = Widget.handsFree;
     [m addItemWithTitle:@"Listen In" action:nil keyEquivalent:@""].submenu = lang;
     [m addItemWithTitle:@"Plan With" action:nil keyEquivalent:@""].submenu = self.agentMenu;
     [m addItem:NSMenuItem.separatorItem];
