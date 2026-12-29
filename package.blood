@@ -1,6 +1,6 @@
 Package {
     name: "bloodesk"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodesk.main"
     caps: [.Env, .Stdio, .Clock, .Process]
     ffi: Ffi {
