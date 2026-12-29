@@ -767,10 +767,12 @@ static void leave_with_parent(void) {
 // What the widget passes on from the person, one line each: "y" or "n" answers a
 // question, "hold" means something is being said, "go TEXT" is a change they made
 // on purpose, "heard TEXT" came from the open microphone, "early TEXT" too but
-// began before the latest question was up, and "drop" means it was nothing.
+// began before the latest question was up, "guess TEXT" is what has been heard so far
+// of something that may not be finished, and "drop" means it was nothing.
 static NSCondition *g_inbox;
 static int g_held, g_reply = -1;
-static NSString *g_note;
+static NSString *g_note, *g_guess;
+static int g_dropped;
 static int g_how; // 0 on purpose, 1 heard, 2 early
 
 // Reads the descriptor directly: a thread waiting inside stdio holds a lock that
@@ -793,7 +795,8 @@ static void read_inbox(void) {
             [g_inbox lock];
             if ([s isEqual:@"y"] || [s isEqual:@"n"]) g_reply = [s isEqual:@"y"];
             else if ([s isEqual:@"hold"]) g_held = 1;
-            else if ([s isEqual:@"drop"]) g_held = 0;
+            else if ([s isEqual:@"drop"]) { g_held = 0; g_guess = nil; g_dropped = 1; }
+            else if ([s hasPrefix:@"guess "]) { g_guess = [s substringFromIndex:6]; g_dropped = 0; }
             else {
                 NSArray *how = @[ @"go ", @"heard ", @"early " ];
                 for (int i = 0; i < 3; i++) {
@@ -803,7 +806,8 @@ static void read_inbox(void) {
                     // count as the less certain of the two.
                     g_how = g_note ? MAX(g_how, i) : i;
                     g_note = g_note ? [NSString stringWithFormat:@"%@. %@", g_note, t] : t;
-                    g_held = 0;
+                    g_held = g_dropped = 0;
+                    g_guess = nil;
                 }
             }
             [g_inbox broadcast];
@@ -840,6 +844,22 @@ int32_t bloodesk_spoken(int64_t ms) {
     int r = g_held || g_note;
     [g_inbox unlock];
     return r;
+}
+
+// Waits for the next thing while there is no request. Copies a guess at what is being
+// said and gives its length, or -1 once something was said for good, -2 if it came to
+// nothing, 0 after `ms`.
+int64_t bloodesk_next(int64_t ms, uint8_t *out, size_t cap) {
+    if (!g_inbox) return 0;
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [g_inbox lock];
+    while (!g_note && !g_guess && !g_dropped && [g_inbox waitUntilDate:until]) {}
+    int64_t r = g_note ? -1 : g_dropped ? -2 : 0;
+    NSString *guess = r ? nil : g_guess;
+    g_guess = nil;
+    g_dropped = 0;
+    [g_inbox unlock];
+    return guess ? give(guess, out, cap) : r;
 }
 
 // Copies what the person said, waiting up to `ms` for them to finish, and

@@ -193,6 +193,20 @@ pub fn say(mut t: Talk, text: str, pictures: [u8]) needs { std.sys.Process } fai
     send(mut t, bloodesk.acp.prompt(bloodesk.acp.Prompt { id: t.sent, session: t.session.clone(), text: all, pictures: shown }))?
 }
 
+/// Whether it can be asked early and told to forget it. Only tried with Claude.
+pub fn cancels(t: Talk) -> bool { !t.acp }
+
+/// Drops the answer under way and waits until it is out of the way.
+pub fn cancel(mut t: Talk) needs { std.sys.Process } fails { Unavailable } {
+    send(mut t, bloodesk.claude.CANCEL)?
+    loop {
+        let l = line(mut t)?
+        // A dropped answer ends as an error, which is what is wanted here.
+        let got: Option<Option<str>> = try bloodesk.claude.answer(l.view_of())
+        if !(got is .Some(.None)) { return }
+    }
+}
+
 /// Waits for more of the answer.
 pub fn hear(mut t: Talk) -> Heard needs { std.sys.Process } fails { Unavailable } {
     if t.acp { return hear_acp(mut t)? }

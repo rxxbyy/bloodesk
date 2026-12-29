@@ -423,6 +423,13 @@ static NSString *decorated(Note *n) {
 @property (atomic) SFSpeechAudioBufferRecognitionRequest *request; // the audio thread reads it
 @end
 
+static BOOL filler(NSString *s);
+static BOOL ends_listening(NSString *s);
+
+// How long the person has to be quiet before the planner may start, and before the
+// request counts as finished.
+static const CFTimeInterval GUESS_AFTER = 0.35, SAID_AFTER = 0.9;
+
 @implementation Widget {
     DropPanel *_panel;
     DropView *_view;
@@ -442,6 +449,9 @@ static NSString *decorated(Note *n) {
     BOOL _session;  // listening until the person turns it off
     BOOL _resting;  // the last request is done and its conversation waits for more
     BOOL _hands;    // the microphone is on for the length of a request
+    BOOL _unused;   // the conversation has had no request yet
+    NSString *_guessed; // passed on early, in case nothing more is said
+    CFTimeInterval _launchedAt;
     BOOL _finished; // it has nothing left to do, even if something is being said
     CFTimeInterval _calledAt; // when it was called by name alone, or clicked
     BOOL _held;     // the request is waiting for the end of what is being said
@@ -627,6 +637,21 @@ static BOOL usable(NSRunningApplication *a) {
     NSAccessibilityPostNotification(_view, NSAccessibilityTitleChangedNotification);
 }
 
+static NSString *one_line(NSString *s) {
+    return [[s componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+}
+
+// Lets the planner start during the pause that shows whether the person is done.
+- (void)guessSoFar {
+    if (!_task || !_resting) return;
+    NSString *so_far = _hands ? [self meant:_heard] : _heard;
+    if (!so_far.length || ends_listening(so_far) || (_unused && filler(so_far))) return;
+    so_far = one_line(so_far);
+    if ([so_far isEqual:_guessed]) return;
+    _guessed = so_far;
+    [self tell:[@"guess " stringByAppendingString:so_far]];
+}
+
 - (void)tick {
     CFTimeInterval now = CACurrentMediaTime();
     // Listening can go on for hours, so silence is not drawn: the drop comes to
@@ -635,11 +660,12 @@ static BOOL usable(NSRunningApplication *a) {
     if (_hands && _view.mood == MoodListening && !_heard.length && now - _stirredAt > 1) { _last = now; return; }
     [_view step:now - _last];
     _last = now;
+    if (_heard.length && now - _heardAt > GUESS_AFTER) [self guessSoFar];
     if (_view.mood == MoodListening && !_hands) {
-        if (_heard.length ? now - _heardAt > 1.3 : now - _quietAt > 8) [self finishListening];
+        if (_heard.length ? now - _heardAt > SAID_AFTER : now - _quietAt > 8) [self finishListening];
         return;
     }
-    if (_hands && _heard.length && now - _heardAt > (_view.mood == MoodAsking ? 0.7 : 1.2)) [self passOn];
+    if (_hands && _heard.length && now - _heardAt > (_view.mood == MoodAsking ? 0.7 : SAID_AFTER)) [self passOn];
     BOOL moving = _hands || _view.mood == MoodThinking || _view.mood == MoodActing;
     if (!moving && !_view.growing && _view.settled) {
         [_tick invalidate];
@@ -798,7 +824,7 @@ static BOOL filler(NSString *s) {
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL mic) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (s == SFSpeechRecognizerAuthorizationStatusAuthorized && mic) {
-                    if (!self->_session || self->_changing) { [self openMicrophone]; return; }
+                    if (!self->_session || self->_changing) { [self openMicrophone]; if (!self->_changing) [self prepare]; return; }
                     self->_run++;
                     [self clearNotes];
                     [self openMicrophone:YES];
@@ -810,6 +836,7 @@ static BOOL filler(NSString *s) {
                     }
                     [self say:@"heard" text:@"Listening…"];
                     [self setMood:MoodListening];
+                    [self prepare];
                     [self rehearse:@"listen"];
                 }
                 else { self->_session = NO; [self endWith:@"error" text:@"Allow Microphone and Speech Recognition for Bloodesk in System Settings, or right-click to type."]; }
@@ -915,7 +942,7 @@ static NSString *speech_problem(NSError *e) {
     self.request = req;
     [was endAudio];
     [old cancel];
-    _heard = nil;
+    _heard = _guessed = nil;
     _quietAt = _heardAt = CACurrentMediaTime();
     __weak Widget *me = self;
     _speech = [_recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *e) {
@@ -948,11 +975,14 @@ static NSString *speech_problem(NSError *e) {
     BOOL early = _view.mood == MoodAsking && _beganAt < _askedAt + 0.3;
     if (ends_listening(text)) { [self endSession]; return; }
     [self listenAfresh];
-    if (_session && !_task) {
-        if (filler(text)) [self clearAfter:0.5];
-        else [self start:text];
+    if (_session && (!_task || (_unused && _resting)) && filler(text)) {
+        if (_held) [self tell:@"drop"];
+        _held = NO;
+        [self clearAfter:0.5];
         return;
     }
+    if (_session && !_task) { [self start:text]; return; }
+    _unused = NO;
     _resting = _finished = NO;
     _held = NO;
     if (!early) [self say:@"heard" text:text]; // else it would push the question's buttons away
@@ -1105,8 +1135,9 @@ static NSString *speech_problem(NSError *e) {
         [self openHands];
         return;
     }
-    if (_task && _resting) { // the same conversation goes on
-        _resting = _finished = NO;
+    NSString *only = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_ONLY"];
+    if (_task && _resting && (!only || [self.target.bundleIdentifier isEqual:only])) { // the same conversation goes on
+        _resting = _finished = _unused = NO;
         _run++;
         [self clearNotes];
         [self say:@"heard" text:text];
@@ -1122,7 +1153,6 @@ static NSString *speech_problem(NSError *e) {
     [self say:@"heard" text:text];
     if (!front) { [self endWith:@"error" text:@"Open the app you want to use first."]; return; }
     // A test must never run in whatever app happens to be in front.
-    NSString *only = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_ONLY"];
     if (only && ![front.bundleIdentifier isEqual:only]) { [self endWith:@"error" text:@"Test skipped: another app is in front."]; return; }
     if (!AXIsProcessTrusted()) {
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES });
@@ -1139,17 +1169,34 @@ static NSString *speech_problem(NSError *e) {
             return;
         }
     }
+    if (![self launch:@[ _session ? @"--stay" : @"--events", @"--pid", @(front.processIdentifier).stringValue, @"do", text ]]) { [self endWith:@"error" text:@"Bloodesk could not start."]; return; }
+    [self setMood:MoodThinking];
+    [self openHands];
+}
+
+// Has the planner up and waiting before there is anything to ask it. Asks for no
+// permissions and says nothing if it cannot: the request itself will.
+- (void)prepare {
+    if (_task || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess()) return;
+    NSRunningApplication *front = self.target;
+    NSString *only = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_ONLY"];
+    if (!front || (only && ![front.bundleIdentifier isEqual:only])) return;
+    if ([self launch:@[ @"--stay", @"--pid", @(front.processIdentifier).stringValue, @"ready" ]]) _resting = _unused = YES;
+}
+
+- (BOOL)launch:(NSArray<NSString *> *)arguments {
     char path[4096];
     uint32_t cap = sizeof path;
-    if (_NSGetExecutablePath(path, &cap) != 0) return;
+    if (_NSGetExecutablePath(path, &cap) != 0) return NO;
     NSTask *t = [NSTask new];
     t.executableURL = [NSURL fileURLWithPath:@(path)];
-    t.arguments = @[ _session ? @"--stay" : @"--events", @"--pid", @(front.processIdentifier).stringValue, @"do", text ];
+    t.arguments = arguments;
     // Apps opened from Finder get a bare PATH, which would hide `claude`.
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     env[@"PATH"] = Widget.path;
     NSString *planner = [NSUserDefaults.standardUserDefaults stringForKey:@"agent"];
     if (planner) env[@"BLOODESK_AGENT"] = planner;
+    if (Widget.careful && !env[@"BLOODESK_MODEL"]) env[@"BLOODESK_MODEL"] = @"opus";
     t.environment = env;
     NSPipe *out = [NSPipe pipe], *in = [NSPipe pipe];
     t.standardOutput = out;
@@ -1157,7 +1204,9 @@ static NSString *speech_problem(NSError *e) {
     t.standardError = NSFileHandle.fileHandleWithNullDevice;
     _answers = in.fileHandleForWriting;
     _line = [NSMutableData data];
-    _stopping = _ended = _resting = _finished = NO;
+    _stopping = _ended = _resting = _finished = _unused = NO;
+    _guessed = nil;
+    _launchedAt = CACurrentMediaTime();
     __weak Widget *me = self;
     out.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
         NSData *d = h.availableData;
@@ -1165,10 +1214,9 @@ static NSString *speech_problem(NSError *e) {
         dispatch_async(dispatch_get_main_queue(), ^{ d.length ? [me read:d from:t] : [me closed:t]; });
     };
     NSError *err = nil;
-    if (![t launchAndReturnError:&err]) { [self endWith:@"error" text:@"Bloodesk could not start."]; return; }
+    if (![t launchAndReturnError:&err]) return NO;
     _task = t;
-    [self setMood:MoodThinking];
-    [self openHands];
+    return YES;
 }
 
 - (void)read:(NSData *)d from:(NSTask *)t {
@@ -1333,7 +1381,11 @@ static NSString *speech_problem(NSError *e) {
     _answers = nil;
     BOOL rested = _resting;
     _resting = NO;
-    if (rested) return;
+    if (rested) {
+        // It waits ten minutes. One that ends at once would only do so again.
+        if (_session && CACurrentMediaTime() - _launchedAt > 60) [self prepare];
+        return;
+    }
     static BOOL again;
     NSString *next = NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_NEXT"]; // for testing: a second request
     if (next && !again) {
@@ -1378,6 +1430,7 @@ static NSString *speech_problem(NSError *e) {
     [self clearNotes];
     _run++;
     [self hideField];
+    if (!_changing) [self prepare];
     NSPoint at = self.dropPoint;
     _view.typingField = YES;
     [self fitWithDropAt:at];
@@ -1460,7 +1513,8 @@ static NSString *speech_problem(NSError *e) {
 
 - (void)planWith:(NSString *)command named:(NSString *)name {
     if (self.busy) return;
-    if (command) [NSUserDefaults.standardUserDefaults setObject:command forKey:@"agent"];
+    [NSUserDefaults.standardUserDefaults setBool:command && !command.length forKey:@"careful"];
+    if (command.length) [NSUserDefaults.standardUserDefaults setObject:command forKey:@"agent"];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"agent"];
     [_task terminate]; // the finished conversation was with the old one
     _task = nil;
@@ -1469,9 +1523,12 @@ static NSString *speech_problem(NSError *e) {
     [self clearNotes];
     [self say:@"why" text:[NSString stringWithFormat:@"%@ plans from now on", name]];
     [self clearAfter:4];
+    if (_session) [self prepare];
 }
 
 - (void)pickAgent:(NSMenuItem *)i { [self planWith:i.representedObject named:i.title]; }
+
++ (BOOL)careful { return [NSUserDefaults.standardUserDefaults boolForKey:@"careful"]; }
 
 - (void)typeAgent {
     NSAlert *a = [NSAlert new];
@@ -1495,7 +1552,8 @@ static NSString *speech_problem(NSError *e) {
     NSMenu *m = [NSMenu new];
     m.autoenablesItems = NO;
     NSString *now = [NSUserDefaults.standardUserDefaults stringForKey:@"agent"];
-    NSMutableArray *all = [@[ @[ @"Claude Code" ] ] mutableCopy];
+    if (!now && Widget.careful) now = @""; // no other agent, but Claude's bigger model
+    NSMutableArray *all = [@[ @[ @"Claude Code" ], @[ @"Claude Code With Opus (Slower)", @"" ] ] mutableCopy];
     [all addObjectsFromArray:Widget.agents];
     BOOL listed = now == nil;
     for (NSArray *a in all) if (a.count > 1 && [now isEqual:a[1]]) listed = YES;

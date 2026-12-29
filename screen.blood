@@ -47,3 +47,24 @@ pub fn parse(raw: str) -> Vec<Element> fails { BadRecord } {
     }
     out
 }
+
+/// The things of an earlier look as they are now, in the earlier order, so a plan made
+/// from that look still points at the right ones. `.None` if anything it held is
+/// different or gone, or anything was added but the one menu button macOS puts in a
+/// window's title bar while that window is recorded.
+pub fn still(before: Vec<Element>, now: Vec<Element>) -> Option<Vec<Element>> {
+    if now.len() < before.len() || now.len() > before.len() + 1 { return .None }
+    let out: Vec<Element> = []
+    let skipped = false
+    for e in now {
+        let i = out.len()
+        if i < before.len() && before[i].role == e.role && before[i].label == e.label && before[i].enabled == e.enabled && before[i].on == e.on && before[i].secure == e.secure {
+            out.push(e.clone())
+        } else if skipped || e.role != "AXMenuButton" {
+            return .None
+        } else {
+            skipped = true
+        }
+    }
+    if out.len() == before.len() { .Some(out) } else { .None }
+}

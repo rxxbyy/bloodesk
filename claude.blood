@@ -20,7 +20,7 @@ pub fn command(system: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command(std.sys.Env.var("BLOODESK_CLAUDE") ?? "claude")
     cmd.args = [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-        "--model", std.sys.Env.var("BLOODESK_MODEL") ?? "opus", "--effort", "low",
+        "--model", std.sys.Env.var("BLOODESK_MODEL") ?? "sonnet", "--effort", "low",
         "--tools", "", "--strict-mcp-config", "--safe-mode", "--disable-slash-commands",
         "--no-session-persistence", "--system-prompt", system.clone(),
     ]
@@ -40,6 +40,9 @@ pub fn message(text: str, pictures: [u8]) -> std.bytes.Bytes {
     b.push_str("}]}}\n")
     b
 }
+
+/// Tells the command to drop the answer it is writing.
+pub const CANCEL: str = "{\"type\":\"control_request\",\"request_id\":\"cancel\",\"request\":{\"subtype\":\"interrupt\"}}\n"
 
 /// The words one output line adds to the answer being written, if any.
 pub fn piece(line: [u8]) -> str fails { std.json.Bad } {
