@@ -423,6 +423,7 @@ static NSString *decorated(Note *n) {
     BOOL _session;  // listening until the person turns it off
     BOOL _resting;  // the last request is done and its conversation waits for more
     BOOL _hands;    // the microphone is on for the length of a request
+    BOOL _finished; // it has nothing left to do, even if something is being said
     BOOL _held;     // the request is waiting for the end of what is being said
     CFTimeInterval _beganAt, _askedAt, _stirredAt;
     int _failures;
@@ -675,7 +676,8 @@ static BOOL usable(NSRunningApplication *a) {
 - (void)endSession {
     _session = NO;
     [self closeMicrophone];
-    if (self.busy) return;
+    if (self.busy && !_finished) return;
+    _resting = _task != nil; // so its end is not reported as a failure
     [_task terminate];
     [self clearNotes];
     [self say:@"why" text:@"Stopped listening"];
@@ -862,7 +864,7 @@ static NSString *speech_problem(NSError *e) {
         else [self start:text];
         return;
     }
-    _resting = NO;
+    _resting = _finished = NO;
     _held = NO;
     if (!early) [self say:@"heard" text:text]; // else it would push the question's buttons away
     if (NSProcessInfo.processInfo.environment[@"BLOODESK_WIDGET_SAY"]) fprintf(stderr, "%s | %s\n", early ? "early" : "passed on", text.UTF8String);
@@ -985,7 +987,7 @@ static NSString *speech_problem(NSError *e) {
         return;
     }
     if (_task && _resting) { // the same conversation goes on
-        _resting = NO;
+        _resting = _finished = NO;
         _run++;
         [self clearNotes];
         [self say:@"heard" text:text];
@@ -1034,7 +1036,7 @@ static NSString *speech_problem(NSError *e) {
     t.standardError = NSFileHandle.fileHandleWithNullDevice;
     _answers = in.fileHandleForWriting;
     _line = [NSMutableData data];
-    _stopping = _ended = _resting = NO;
+    _stopping = _ended = _resting = _finished = NO;
     __weak Widget *me = self;
     out.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
         NSData *d = h.availableData;
@@ -1147,6 +1149,7 @@ static NSString *speech_problem(NSError *e) {
         if (!_session) { _ended = YES; [_task terminate]; }
         // Something said meanwhile is already on its way to the next request.
         else _resting = !_held;
+        _finished = YES;
         [self endWith:@"done" text:text];
         NSInteger ring = _pointed;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (ring == self->_pointed) [self stopPointing]; });
@@ -1154,7 +1157,7 @@ static NSString *speech_problem(NSError *e) {
         return;
     }
     if (_resting && [kind isEqual:@"done"]) { _ended = YES; return; } // it waited long enough
-    _resting = NO;
+    _resting = _finished = NO;
     if ([kind isEqual:@"paused"]) {
         [self say:@"why" text:text];
         [self setMood:MoodIdle];

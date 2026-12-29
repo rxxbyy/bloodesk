@@ -44,9 +44,25 @@ Code, so there is no API key to set up.
 
 ## Get started
 
-You need macOS 15 or later on Apple silicon, Xcode's command line tools,
-[Blood](https://blood-lang.org) 0.0.25, and
+You need a Mac with Apple silicon, macOS 15 or later, and
 [Claude Code](https://code.claude.com/docs), signed in once with `claude auth login`.
+
+1. Download `Bloodesk-VERSION.dmg` from the
+   [latest release](https://github.com/rxxbyy/bloodesk/releases/latest), open it and drag
+   Bloodesk to Applications.
+2. Open Bloodesk. macOS blocks it the first time, because this build is not notarized by
+   Apple. Go to System Settings > Privacy & Security and choose **Open Anyway**. Only do
+   this for a copy from this page; you can compare it with the `.sha256` file beside it, or
+   build it yourself.
+3. Click the drop, or press Control+Option+Space, and say what you want.
+
+macOS asks for Accessibility, Microphone and Speech Recognition the first time. Screen
+Recording is optional: without it, Bloodesk works from labels alone. If it says on-device
+speech is not ready, turn on Dictation in System Settings > Keyboard.
+
+### Build it yourself
+
+This also needs Xcode's command line tools and [Blood](https://blood-lang.org) 0.0.25.
 
 ```sh
 git clone https://github.com/rxxbyy/bloodesk
@@ -54,10 +70,6 @@ cd bloodesk
 ./scripts/bundle.sh
 open build/Bloodesk.app
 ```
-
-Click the drop, or press Control+Option+Space, and say what you want. macOS asks for
-Accessibility, Microphone and Speech Recognition the first time. Screen Recording is
-optional: without it, Bloodesk works from labels alone.
 
 <details>
 <summary><b>Keep the permissions when you rebuild</b></summary>
@@ -293,6 +305,9 @@ blood lint
 | [`claude.blood`](claude.blood) | The conversation with the `claude` command |
 | [`command.blood`](command.blood) | Direct commands and spoken yes, no and stop |
 | [`native/`](native) | Accessibility, screen recording, the drop, speech and drawing |
+
+`scripts/release.sh` tests, builds and packages the disk image. `scripts/icon.sh` redraws the
+app icon from the widget's own liquid.
 
 ## Credits
 

@@ -2,6 +2,7 @@
 
 ## Blood
 
+Bloodesk is compiled with Blood and includes parts of its runtime and standard library.
 The light model, height field and grain sizing in `native/bloodesk_liquid.m` are adapted
 from the fluid on blood-lang.org, in https://github.com/anomalyco/blood
 (`site/app/ex_finale_ink.blood`, `site/app/ex_finale_art.blood`).
