@@ -49,6 +49,7 @@ static int has_text(CFTypeRef v) {
 
 // `clip` is the part of the screen the element can show in. A long document says
 // it is as tall as all its text, so its middle can be far outside the window.
+static NSMutableSet<NSString *> *g_listed; // what this look has so far
 static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs, CGRect clip) {
     if (depth > MAX_DEPTH || g_count >= MAX_ELEMENTS || o->full) return;
     CFArrayRef vals = NULL;
@@ -89,7 +90,14 @@ static void walk(AXUIElementRef el, int depth, Out *o, CFArrayRef attrs, CGRect 
     }
     int checked = CFGetTypeID(value) == CFNumberGetTypeID() && [(__bridge NSNumber *)value intValue] == 1;
 
-    if (has_text(role) && s.width > 0 && s.height > 0 && (label || secure)) {
+    // A full-screen browser lists each tab four times, all in the same place.
+    BOOL again = NO;
+    if (has_text(role) && has_text(label) && s.width > 0 && s.height > 0) {
+        NSString *key = [NSString stringWithFormat:@"%@\t%@\t%.0f %.0f %.0f %.0f", (__bridge NSString *)role, (__bridge NSString *)label, p.x, p.y, s.width, s.height];
+        again = [g_listed containsObject:key];
+        if (!again) [g_listed addObject:key];
+    }
+    if (!again && has_text(role) && s.width > 0 && s.height > 0 && (label || secure)) {
         char head[96];
         int on = !(CFGetTypeID(enabled) == CFBooleanGetTypeID() && !CFBooleanGetValue(enabled));
         size_t mark = o->len;
@@ -128,6 +136,7 @@ int64_t bloodesk_snapshot(int32_t pid, uint8_t *out, size_t cap) {
         NSArray *attrs = @[ @"AXRole", @"AXTitle", @"AXDescription", @"AXValue", @"AXPosition",
                             @"AXSize", @"AXEnabled", @"AXChildren", @"AXSubrole", @"AXPlaceholderValue" ];
         Out o = { out, 0, cap, 0 };
+        g_listed = [NSMutableSet set];
         walk(app, 0, &o, (__bridge CFArrayRef)attrs, CGRectInfinite);
         CFRelease(app);
         return (int64_t)o.len;
@@ -271,6 +280,57 @@ void bloodesk_reach(int32_t pid, int64_t x, int64_t y) {
 }
 
 
+static NSString *copy_text(AXUIElementRef el, CFStringRef attr);
+int32_t bloodesk_click(int32_t pid, int64_t x, int64_t y, int32_t right);
+
+static BOOL in_page(AXUIElementRef el) {
+    id up = (__bridge id)el;
+    for (int i = 0; i < 60 && up; i++) {
+        if ([copy_text((__bridge AXUIElementRef)up, kAXRoleAttribute) isEqual:@"AXWebArea"]) return YES;
+        CFTypeRef next = NULL;
+        if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)up, kAXParentAttribute, &next) != kAXErrorSuccess) next = NULL;
+        up = CFBridgingRelease(next);
+    }
+    return NO;
+}
+
+// Whether a click at a point would land on a listed element: on it or on something
+// inside it, unless that is a control of its own.
+int32_t bloodesk_hits(int32_t pid, int64_t n, int64_t x, int64_t y) {
+    @autoreleasepool {
+        if (n < 0 || n >= g_count) return 0;
+        id owner = CFBridgingRelease(AXUIElementCreateApplication(pid));
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)owner, 0.25);
+        AXUIElementRef at = NULL;
+        if (AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)owner, x, y, &at) != kAXErrorSuccess || !at) return 0;
+        id up = CFBridgingRelease(at);
+        for (int i = 0; i < 8 && up; i++) {
+            if (CFEqual((__bridge CFTypeRef)up, g_elements[n])) return 1;
+            NSString *r = copy_text((__bridge AXUIElementRef)up, kAXRoleAttribute);
+            if ([@[ @"AXButton", @"AXLink", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton", @"AXMenuButton", @"AXMenuItem", @"AXTextField", @"AXComboBox" ] containsObject:r ?: @""]) return 0;
+            CFTypeRef next = NULL;
+            if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)up, kAXParentAttribute, &next) != kAXErrorSuccess) next = NULL;
+            up = CFBridgingRelease(next);
+        }
+        return 0;
+    }
+}
+
+int32_t bloodesk_on_page(int64_t id) { return id >= 0 && id < g_count && in_page(g_elements[id]); }
+
+// Clicks something in a web page with the mouse, as pages can ignore a press while
+// saying it worked, such as on a video whose buttons are hidden until the pointer is
+// there. 1 if it did, 0 if a press is the better way.
+int32_t bloodesk_click_in_page(int32_t pid, int64_t id, int64_t x, int64_t y) {
+    if (id < 0 || id >= g_count || !in_page(g_elements[id]) || !owns(pid, CGPointMake(x, y))) return 0;
+    glide(CGPointMake(x, y));
+    for (int i = 0; i < 5; i++) {
+        usleep(30000);
+        if (bloodesk_hits(pid, id, x, y)) return bloodesk_click(pid, x, y, 0) == 0;
+    }
+    return 0;
+}
+
 // -1 no access, -3 another app is under the point.
 int32_t bloodesk_click(int32_t pid, int64_t x, int64_t y, int32_t right) {
     if (!AXIsProcessTrusted()) return -1;
@@ -362,17 +422,6 @@ static NSString *copy_text(AXUIElementRef el, CFStringRef attr) {
 
 static NSUInteger occurrences(NSString *hay, NSString *needle) {
     return hay.length && needle.length ? [hay componentsSeparatedByString:needle].count - 1 : 0;
-}
-
-static BOOL in_page(AXUIElementRef el) {
-    id up = (__bridge id)el;
-    for (int i = 0; i < 60 && up; i++) {
-        if ([copy_text((__bridge AXUIElementRef)up, kAXRoleAttribute) isEqual:@"AXWebArea"]) return YES;
-        CFTypeRef next = NULL;
-        if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)up, kAXParentAttribute, &next) != kAXErrorSuccess) next = NULL;
-        up = CFBridgingRelease(next);
-    }
-    return NO;
 }
 
 // Types into the app's focused element, then reads it back.
@@ -767,10 +816,12 @@ static void leave_with_parent(void) {
 // What the widget passes on from the person, one line each: "y" or "n" answers a
 // question, "hold" means something is being said, "go TEXT" is a change they made
 // on purpose, "heard TEXT" came from the open microphone, "early TEXT" too but
-// began before the latest question was up, and "drop" means it was nothing.
+// began before the latest question was up, "guess TEXT" is what has been heard so far
+// of something that may not be finished, and "drop" means it was nothing.
 static NSCondition *g_inbox;
 static int g_held, g_reply = -1;
-static NSString *g_note;
+static NSString *g_note, *g_guess;
+static int g_dropped;
 static int g_how; // 0 on purpose, 1 heard, 2 early
 
 // Reads the descriptor directly: a thread waiting inside stdio holds a lock that
@@ -793,7 +844,8 @@ static void read_inbox(void) {
             [g_inbox lock];
             if ([s isEqual:@"y"] || [s isEqual:@"n"]) g_reply = [s isEqual:@"y"];
             else if ([s isEqual:@"hold"]) g_held = 1;
-            else if ([s isEqual:@"drop"]) g_held = 0;
+            else if ([s isEqual:@"drop"]) { g_held = 0; g_guess = nil; g_dropped = 1; }
+            else if ([s hasPrefix:@"guess "]) { g_guess = [s substringFromIndex:6]; g_dropped = 0; }
             else {
                 NSArray *how = @[ @"go ", @"heard ", @"early " ];
                 for (int i = 0; i < 3; i++) {
@@ -803,7 +855,8 @@ static void read_inbox(void) {
                     // count as the less certain of the two.
                     g_how = g_note ? MAX(g_how, i) : i;
                     g_note = g_note ? [NSString stringWithFormat:@"%@. %@", g_note, t] : t;
-                    g_held = 0;
+                    g_held = g_dropped = 0;
+                    g_guess = nil;
                 }
             }
             [g_inbox broadcast];
@@ -840,6 +893,22 @@ int32_t bloodesk_spoken(int64_t ms) {
     int r = g_held || g_note;
     [g_inbox unlock];
     return r;
+}
+
+// Waits for the next thing while there is no request. Copies a guess at what is being
+// said and gives its length, or -1 once something was said for good, -2 if it came to
+// nothing, 0 after `ms`.
+int64_t bloodesk_next(int64_t ms, uint8_t *out, size_t cap) {
+    if (!g_inbox) return 0;
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [g_inbox lock];
+    while (!g_note && !g_guess && !g_dropped && [g_inbox waitUntilDate:until]) {}
+    int64_t r = g_note ? -1 : g_dropped ? -2 : 0;
+    NSString *guess = r ? nil : g_guess;
+    g_guess = nil;
+    g_dropped = 0;
+    [g_inbox unlock];
+    return guess ? give(guess, out, cap) : r;
 }
 
 // Copies what the person said, waiting up to `ms` for them to finish, and

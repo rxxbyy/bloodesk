@@ -42,7 +42,10 @@ pub fn parse(text: str) -> Command {
     if after(s, low, "type ") is .Some(t) { return .Type(t.clone()) }
     if after(s, low, "click on ") is .Some(t) { return .Click(t.clone()) }
     if after(s, low, "click ") is .Some(t) { return .Click(t.clone()) }
-    if after(s, low, "press ") is .Some(t) { return .Press(lower(t)) }
+    if after(s, low, "haz clic en ") is .Some(t) { return .Click(t.clone()) }
+    for word in ["press ", "pulsa ", "presiona "] {
+        if after(s, low, word) is .Some(t) { return .Press(lower(t)) }
+    }
     for word in ["open ", "switch to ", "abre ", "abrir "] {
         if after(s, low, word) is .Some(t) { return .Open(t.clone()) }
     }

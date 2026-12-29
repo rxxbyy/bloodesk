@@ -310,6 +310,24 @@ int32_t bloodesk_eyes_check(int64_t x, int64_t y) {
     return r;
 }
 
+// Whether a point keeps changing by itself, as in a video: different in each of four
+// looks over a third of a second, which is longer than a window takes to come up.
+int32_t bloodesk_eyes_moving(int64_t x, int64_t y) {
+    __block CVPixelBufferRef was = NULL;
+    __block int32_t moving = 1;
+    for (int i = 0; i < 5 && moving; i++) {
+        if (i) usleep(90000);
+        dispatch_sync(eyes(), ^{
+            if (!g_now || !on_picture(x, y)) { moving = 0; return; }
+            CGPoint p = CGPointMake(g_sent_crop.origin.x + x / g_sent_scale, g_sent_crop.origin.y + y / g_sent_scale);
+            if (was && (was == g_now || difference(was, g_now, p) <= 2)) moving = 0;
+            keep(&was, g_now);
+        });
+    }
+    if (was) CVPixelBufferRelease(was);
+    return moving;
+}
+
 // Picture pixels to screen points.
 int64_t bloodesk_eyes_x(int64_t x) {
     __block int64_t r;

@@ -218,3 +218,27 @@ test "no, stop is a stop" {
     assert bloodesk.command.spoken("no ya") != bloodesk.command.Spoken.Stop
     assert bloodesk.command.spoken("no me refiero a eso") == bloodesk.command.Spoken.Other
 }
+
+priv fn thing(id: i64, role: str, label: str) -> bloodesk.screen.Element {
+    bloodesk.screen.Element { id: id, x: 0, y: 0, w: 9, h: 9, enabled: true, secure: false, on: false, role: role.clone(), label: label.clone() }
+}
+
+test "an early plan is kept only while the screen stays the same" {
+    let before: Vec<bloodesk.screen.Element> = [thing(0, "AXWindow", "Note"), thing(1, "AXButton", "Bold"), thing(2, "AXButton", "Send")]
+    let shared: Vec<bloodesk.screen.Element> = [thing(0, "AXWindow", "Note"), thing(1, "AXMenuButton", "Window sharing"), thing(2, "AXButton", "Bold"), thing(3, "AXButton", "Send")]
+    let now = bloodesk.screen.still(before, shared) ?? []
+    assert now.len() == 3
+    assert now[1].id == 2 && now[1].label == "Bold"
+    assert bloodesk.screen.still(before, before) is .Some(_)
+    let dialog: Vec<bloodesk.screen.Element> = [thing(0, "AXWindow", "Note"), thing(1, "AXButton", "Bold"), thing(2, "AXButton", "Send"), thing(3, "AXButton", "Delete")]
+    assert bloodesk.screen.still(before, dialog) is .None
+    let swapped: Vec<bloodesk.screen.Element> = [thing(0, "AXWindow", "Note"), thing(1, "AXButton", "Send"), thing(2, "AXButton", "Bold")]
+    assert bloodesk.screen.still(before, swapped) is .None
+    let gone: Vec<bloodesk.screen.Element> = [thing(0, "AXWindow", "Note"), thing(1, "AXButton", "Bold")]
+    assert bloodesk.screen.still(before, gone) is .None
+}
+
+test "direct commands in Spanish" {
+    assert bloodesk.command.parse("pulsa Guardar") == bloodesk.command.Command.Press("guardar")
+    assert bloodesk.command.parse("haz clic en Guardar") == bloodesk.command.Command.Click("Guardar")
+}

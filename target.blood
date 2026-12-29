@@ -42,14 +42,19 @@ pub fn find(els: Vec<bloodesk.screen.Element>, label: str) -> Match {
 
 /// The label of the smallest element at a screen point, or nothing.
 pub fn at(els: Vec<bloodesk.screen.Element>, x: i64, y: i64) -> str {
+    if under(els, x, y) is .Some(e) { e.label.clone() } else { "" }
+}
+
+/// The smallest element at a screen point.
+pub fn under(els: Vec<bloodesk.screen.Element>, x: i64, y: i64) -> Option<bloodesk.screen.Element> {
     let best: i64 = -1
-    let label = ""
+    let found: Option<bloodesk.screen.Element> = .None
     for e in els {
         if x < e.x || y < e.y || x >= e.x + e.w || y >= e.y + e.h { continue }
         if best < 0 || e.w * e.h < best {
             best = e.w * e.h
-            label = e.label.clone()
+            found = .Some(e.clone())
         }
     }
-    label
+    found
 }

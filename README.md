@@ -87,7 +87,8 @@ your login keychain. Put its name in `BLOODESK_SIGN_ID` or in a file called
 
 ### Use another agent
 
-Claude Code plans by default. To use a different one, right-click the drop and choose
+Claude Code plans by default, with the Sonnet model because it answers sooner. **Plan
+With > Claude Code With Opus** is slower and may do better on hard requests. To use a different one, right-click the drop and choose
 **Plan With**. It lists the agents it knows and finds on your Mac, and **Other ACP
 Agent…** takes any command that starts one, such as `opencode acp`. Sign in with that
 agent's own app first. From the terminal, set `BLOODESK_AGENT`:
@@ -246,8 +247,11 @@ pub fn key(name: str, finder: bool) -> Verdict {
   and the next look waits only until the screen stops changing.
 - **Records locally, sends little.** The app's windows are recorded in memory. Each turn
   sends one sharp picture and up to three small ones from moments when something changed.
-- **Skips the model when it can.** `click Save` is matched and pressed on your Mac.
-- **Keeps one process warm** between turns and follow-ups.
+- **Plans while you pause.** It starts on what it has heard after a third of a second of
+  quiet, and uses that plan only if you said nothing more and the screen is the same.
+- **Skips the model when it can.** "Click Save", "press tab" and "open Notes" are matched
+  and done on your Mac, spoken or typed.
+- **Keeps Claude warm** from the moment you start listening.
 
 Measured on an Apple M3 with a small TextEdit window (33 elements):
 
@@ -258,6 +262,16 @@ Measured on an Apple M3 with a small TextEdit window (33 elements):
 | Whole direct command (`click`, `type`, `press`) | 0.16 to 0.25 s |
 | Prepare one recorded frame | about 5 ms |
 | Claude finds an unlabelled icon in a picture | first action after 1.6 to 2.2 s (four rehearsals) |
+
+From the last word to the first action, with the same recorded voice in a small practice
+window, two runs each. This includes the pause that shows you have finished: 1.2 s in
+0.3.0, 0.9 s now.
+
+| Spoken request | 0.3.0 | Now |
+|---|---|---|
+| "Click next page" (no planning needed) | 3.1 and 5.0 s | 1.0 s both times |
+| "Please type good morning" | 2.7 and 3.0 s | 1.3 and 1.5 s |
+| "Make the text bold" (first request) | 2.8 and 3.3 s, without starting Claude | 1.8 and 1.9 s |
 
 Planned requests are mostly spent waiting for Claude. These are Bloodesk's own numbers,
 not a comparison with any other product. Listening in silence uses about 23% of one core,
@@ -275,7 +289,7 @@ blood build -o build/bloodesk
 
 macOS asks for Accessibility access for the app you run it from, such as Terminal. Apps
 are found by the name you see or their English file name. `BLOODESK_MODEL` picks another
-Claude model (default `opus`).
+Claude model (default `sonnet`).
 
 To see a plan without anything being touched, give it a saved screen: ten tab-separated
 fields per line (id, x, y, width, height, enabled, password field, on, role, label). Add
@@ -299,11 +313,15 @@ with what it gets is up to its maker, unless its model runs on your Mac.
   person in the room can still answer, change or start a request. Turn on
   [Only When Called](#only-when-called), or stop the listening before calls and private
   talk.
+- **It starts before you finish.** While you pause, what it has heard so far goes to Claude
+  with the labels and picture of the app in front, so the plan is ready sooner. If you go
+  on talking, that plan is dropped and another is made, which uses a little more of your
+  plan's allowance. Nothing is done until you have finished.
 - **Labels and visible text** of the target app go to Claude with each planned step. When
   a request moves to another app, that app becomes the target.
 - **Pictures** of the target app's windows, and only that app's, go too if you allow
   Screen Recording. Anything visible in those windows can be in them. Recording runs only
-  during a planned request, holds the last 8 seconds in memory, is never written to disk,
+  during a planned request or while you are saying one, holds the last 8 seconds in memory, is never written to disk,
   and is wiped and paused while a password field is active.
 - **Your Claude login** stays with the `claude` command. Bloodesk starts it unmodified,
   never reads its login, and does not pass `ANTHROPIC_API_KEY` on to it. Planning uses
@@ -324,6 +342,9 @@ with what it gets is up to its maker, unless its model runs on your Mac.
   of the name is enough: "open FL Studio" finds FL Studio 2026. It
   never opens password managers, terminals or script runners. That list is short and by
   name, so an unlisted one is asked about like any other app.
+- Leaves a point alone if the picture there changed since Claude saw it. Something that
+  never stops moving, like a video, is clicked only if the point is still on the same
+  labelled thing.
 - Never types into password fields or reads their contents.
 - Sends keystrokes only to the target app, never to whatever has focus, and reads typed
   text back before reporting success.
