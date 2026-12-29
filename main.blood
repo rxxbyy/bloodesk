@@ -7,6 +7,9 @@ pub extern service Native {
     fn press(id: i64) -> i32 = "bloodesk_press";
     fn focus(id: i64) -> i32 = "bloodesk_focus";
     fn click(pid: i32, x: i64, y: i64, right: i32) -> i32 = "bloodesk_click";
+    fn reach(pid: i32, x: i64, y: i64) = "bloodesk_reach";
+    fn place(pid: i32, id: i64, x: i64, y: i64, w: i64, h: i64, mut out: [u8]) -> i64 = "bloodesk_place";
+    fn step(ms: i64) -> i32 = "bloodesk_step";
     fn scroll(pid: i32, x: i64, y: i64, dx: i64, dy: i64) -> i32 = "bloodesk_scroll";
     fn drag(pid: i32, x: i64, y: i64, tx: i64, ty: i64) -> i32 = "bloodesk_drag";
     fn menu(id: i64) -> i32 = "bloodesk_menu";
@@ -146,6 +149,7 @@ priv fn press_element(e: bloodesk.screen.Element, pid: i32, yes: bool, risky: bo
     if (risky || risky_label(name, pid)) && !confirmed("Press \"$name\"?", yes)? {
         fail Trouble { message: "The person declined pressing \"$name\"." }
     }
+    Native.reach(pid, e.center_x(), e.center_y())
     if Native.press(e.id) == 0 { return "pressed \"$name\"" }
     front(pid)?
     let code = Native.click(pid, e.center_x(), e.center_y(), 0)
@@ -320,14 +324,42 @@ priv fn scroll(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pi
     landed(Native.scroll(pid, at.x, at.y, dx, dy), "scrolled ${a.text}", "That place")?
 }
 
+/// Puts a ring around something and touches nothing. What is inside a closed menu
+/// cannot be seen yet, so the menu gets the ring and Claude is told.
+priv fn show(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32) -> str needs { Native } fails { Trouble } {
+    if Native.events() == 0 { fail Trouble { message: "Only the widget can point at things. Say where it is instead." } }
+    let raw: Vec<u8> = Vec.filled<u8>(1024, 0)
+    if a.id < 0 {
+        if Native.eyes_check(a.x, a.y) != 0 { fail Trouble { message: "That point is not on the picture, or it changed. Look again." } }
+        // No element, so nothing to rest the pointer on either.
+        Native.place(pid, -1, 0, 0, 0, 0, mut raw)
+        report("show", "${Native.eyes_x(a.x)} ${Native.eyes_y(a.y)} 0 0 ${a.text}")
+        return "pointed at \"${a.text}\""
+    }
+    if a.id.to_u64() >= els.len() { fail Trouble { message: "No element has that id." } }
+    let e = els[a.id.to_u64()].clone()
+    let n = Native.place(pid, e.id, e.x, e.y, e.w, e.h, mut raw)
+    if n <= 0 { fail Trouble { message: "\"${e.label}\" is not visible right now. Scroll to it, or show what leads to it." } }
+    let at = (std.text.from_utf8_slice(raw.view_of()[0..n.to_u64()]) ?? "").split("\t")
+    if at.len() == 2 {
+        report("show", "${at[0]} ${at[1]}")
+        return "pointed at the closed menu \"${at[1]}\", which holds \"${e.label}\". Point at \"${e.label}\" once it is open"
+    }
+    report("show", "${at[0]} ${a.text}")
+    "pointed at \"${e.label}\""
+}
+
 priv fn run_action(a: bloodesk.planner.Action, els: Vec<bloodesk.screen.Element>, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio } fails { Trouble } {
     if a.tool == "press_key" {
+        // Never ask about something that cannot be done anyway.
+        if bloodesk.keys.parse(a.text) is .None { fail Trouble { message: "Unknown key \"${a.text}\"." } }
         if (a.risky || bloodesk.gate.key(a.text, is_app(pid, "com.apple.finder")) == bloodesk.gate.Verdict.Confirm) && !confirmed("Press ${a.text}?", yes)? {
             fail Trouble { message: "The person declined pressing ${a.text}." }
         }
         return press_key(a.text, pid)?
     }
     if a.tool == "click_at" || a.tool == "right_click" && a.id < 0 { return click_point(a, els, pid, yes)? }
+    if a.tool == "show" { return show(a, els, pid)? }
     if a.tool == "drag" { return drag(a, els, pid, yes)? }
     if a.tool == "scroll" { return scroll(a, els, pid)? }
     if a.tool == "type_text" && a.id < 0 {
@@ -386,6 +418,10 @@ priv struct Run {
     overheard: str
     /// Waiting for the person after they used the mouse or keyboard.
     paused: bool
+    /// Showing the person how instead of doing it, until they say something.
+    guiding: bool
+    /// Something was pointed out this turn.
+    shown: bool
 }
 
 /// How long a paused request waits to be told what to do.
@@ -412,7 +448,28 @@ priv fn take_note(mut r: Run) needs { Native } fails { Trouble } {
     // Only words said on purpose, or during a pause, excuse using the mouse.
     if Native.note_how() == 0 || r.paused { r.started = Native.now_ns() }
     r.paused = false
+    r.guiding = false
     r.clean = false
+}
+
+/// How long to wait for the person to do a step they were shown.
+const STEP_MS: i64 = 120_000
+
+/// After pointing something out, waits for the person to act on it. False if they
+/// did not.
+priv fn their_turn(mut r: Run) -> bool needs { Native } fails { Trouble } {
+    let what = Native.step(STEP_MS)
+    if what == 0 { return false }
+    // What they did was asked for, so it does not pause the request.
+    r.started = Native.now_ns()
+    if what == 2 {
+        take_note(mut r)?
+        return true
+    }
+    r.log.push("Then the person clicked, typed or rested the pointer on a menu. Check whether it was that step.\n")
+    let now = Native.front()
+    if now > 0 && now != r.pid { r.log.push("They are now in ${app_name(now)}. Use open_app to go on there.\n") }
+    true
 }
 
 /// Runs before every action. Using the mouse or keyboard pauses the request, so
@@ -461,16 +518,34 @@ priv fn change_app(mut r: Run, name: str) -> str needs { Native, std.sys.Stdio }
 /// later actions were planned on the assumption that this one worked.
 priv fn perform(mut r: Run, a: bloodesk.planner.Action) needs { Native, std.sys.Stdio } fails { Trouble } {
     if !r.clean { return }
-    check_in(mut r)?
+    // Pointing touches nothing, so the person may keep using the mouse meanwhile.
+    if a.tool == "show" { take_note(mut r)? } else { check_in(mut r)? }
     if !r.clean { return }
+    if r.guiding && a.tool != "show" && a.tool != "scroll" && a.tool != "open_app" {
+        r.log.push("not done: you are showing the person how, so point at the next thing and let them do it\n")
+        r.clean = false
+        return
+    }
     if !a.why.is_empty() { report("why", a.why) }
     let res = if a.tool == "open_app" { try change_app(mut r, a.text) } else { try run_action(a, r.els, r.pid, r.yes) }
     match res {
         .Ok(m) => {
-            report("did", m)
+            if a.tool == "show" {
+                r.guiding = true
+                r.shown = true
+            } else {
+                report("did", m)
+            }
             r.log.push("ok: $m\n")
         }
         .Err(t) => {
+            // More than a plain no is a correction, not a refusal.
+            if t.message.contains("person declined") && Native.spoken(0) != 0 {
+                report("answered", "Taking in what you said")
+                r.log.push("not done: you asked about this step and the person answered with a correction instead of yes or no: ${t.message}\n")
+                r.clean = false
+                return
+            }
             report("failed", t.message)
             r.log.push("failed: ${t.message}\n")
             r.clean = false
@@ -487,6 +562,7 @@ priv fn turn(mut talk: bloodesk.claude.Talk, mut r: Run, ask: str) -> Option<blo
     bloodesk.claude.say(mut talk, ask, seen.view_of()) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
     r.log = ""
     r.clean = true
+    r.shown = false
     let begun = false
     loop {
         let heard = bloodesk.claude.hear(mut talk) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
@@ -522,19 +598,72 @@ priv fn wake() -> bloodesk.claude.Talk needs { std.sys.Env, std.sys.Process } fa
     bloodesk.claude.start(bloodesk.planner.SYSTEM) catch { bloodesk.claude.Unavailable { why } => fail Trouble { message: why.clone() } }
 }
 
+/// How long a finished conversation waits for more before it is let go.
+const REST_MS: i64 = 600_000
+
+/// Tells the person the outcome and waits for whatever they say next. Nothing is
+/// recorded meanwhile. False once nobody has said anything for a long time.
+priv fn rest(mut r: Run, outcome: str) -> bool needs { Native } fails { Trouble } {
+    let asked = outcome.contains("?")
+    Native.eyes_stop()
+    report("rest", outcome)
+    loop {
+        if Native.spoken(REST_MS) == 0 { return false }
+        let .Some(text) = words(120_000, true)? else { continue }
+        let means = bloodesk.command.spoken(text)
+        if means == bloodesk.command.Spoken.Stop || !asked && means != bloodesk.command.Spoken.Other {
+            report("rest", "")
+            continue
+        }
+        // It is for whatever app they are in now, like any new request.
+        let now = Native.front()
+        if now > 0 && !is_app(now, "dev.bloodesk.widget") { r.pid = now }
+        r.home = r.pid
+        r.started = Native.now_ns()
+        r.guiding = false
+        r.paused = false
+        r.overheard = ""
+        if asked {
+            r.goal.push("\nYou asked: $outcome\nThe person said next: $text")
+        } else {
+            r.goal = text.clone()
+            r.agreed = []
+        }
+        r.said = "The person said next: $text\n"
+        Native.eyes_start(r.pid)
+        return true
+    }
+}
+
 /// `talks` holds the conversation in use and, near its end, the next one warming up.
 priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bool) -> str needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble } {
-    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true, goal: goal.clone(), home: pid, agreed: [], said: "", overheard: "", paused: false }
+    let r = Run { pid: pid, yes: yes, started: Native.now_ns(), els: look(pid)?, log: "", clean: true, goal: goal.clone(), home: pid, agreed: [], said: "", overheard: "", paused: false, guiding: false, shown: false }
     let ask = "Request: $goal\n\nApp: ${app_name(r.pid)}\nScreen:\n${bloodesk.planner.describe(r.els)}"
     let history = ""
     let muddled: u64 = 0
-    for n in 1..MAX_TURNS + 1 {
+    let n: u64 = 0
+    let turns: u64 = 0
+    while turns < MAX_TURNS {
+        n += 1
+        turns += 1
+        let next = false
         let got = turn(mut talks[0], mut r, ask)?
         if got is .Some(p) {
             muddled = 0
             // A change can arrive while the last step runs.
             take_note(mut r)?
-            if p.done && r.clean { return p.say.clone() }
+            if p.done && r.clean {
+                if Native.events() != 2 { return p.say.clone() }
+                if !rest(mut r, p.say)? { return "" }
+                if history.len() > 20_000 { history = "" }
+                r.log.push("Finished, and told the person: ${p.say}\n${r.said}")
+                next = true
+                turns = 0
+            }
+            if r.shown && r.clean && !next {
+                if !p.say.is_empty() { report("why", p.say) }
+                if !their_turn(mut r)? { return "I will leave it there. Ask me again when you want to go on." }
+            }
         } else {
             muddled += 1
             if muddled == 2 { fail Trouble { message: "Claude's answer did not make sense twice, so Bloodesk stopped." } }
@@ -543,7 +672,7 @@ priv fn steps(mut talks: Vec<bloodesk.claude.Talk>, goal: str, pid: i32, yes: bo
         Native.eyes_settle(1000)
         r.els = look(r.pid)?
         let now = "App: ${app_name(r.pid)}\n${bloodesk.planner.describe(r.els)}"
-        ask = "${r.said}Results, any later actions were skipped:\n${r.log}\nScreen now:\n$now"
+        ask = if next { "${r.said}\nScreen now:\n$now" } else { "${r.said}Results, any later actions were skipped:\n${r.log}\nScreen now:\n$now" }
         r.said = ""
         if n % FRESH_AFTER == FRESH_AFTER - 1 { talks.push(wake()?) }
         if n % FRESH_AFTER == 0 {
@@ -605,7 +734,7 @@ priv fn rehearse(goal: str) -> str needs { Native, std.sys.Stdio, std.sys.Env, s
         .Ok(p) => {
             let out = ""
             for a in p.actions {
-                let gate = if a.tool == "press_key" { bloodesk.gate.key(a.text, false) } else if a.tool == "open_app" { if find_app(a.text) is .Some(app) { bloodesk.gate.app(app, goal) } else { bloodesk.gate.Verdict.Refuse } } else if a.tool == "scroll" { bloodesk.gate.Verdict.Allow } else if a.id < 0 && a.tool != "type_text" { bloodesk.gate.click(a.text) } else if a.tool == "type_text" && a.id < 0 { bloodesk.gate.typing(false, a.text) } else if a.id.to_u64() >= els.len() { bloodesk.gate.Verdict.Refuse } else if a.tool == "click" { bloodesk.gate.click(els[a.id.to_u64()].label) } else { bloodesk.gate.typing(els[a.id.to_u64()].secure, a.text) }
+                let gate = if a.tool == "press_key" { bloodesk.gate.key(a.text, false) } else if a.tool == "open_app" { if find_app(a.text) is .Some(app) { bloodesk.gate.app(app, goal) } else { bloodesk.gate.Verdict.Refuse } } else if a.tool == "scroll" || a.tool == "show" { bloodesk.gate.Verdict.Allow } else if a.id < 0 && a.tool != "type_text" { bloodesk.gate.click(a.text) } else if a.tool == "type_text" && a.id < 0 { bloodesk.gate.typing(false, a.text) } else if a.id.to_u64() >= els.len() { bloodesk.gate.Verdict.Refuse } else if a.tool == "click" { bloodesk.gate.click(els[a.id.to_u64()].label) } else { bloodesk.gate.typing(els[a.id.to_u64()].secure, a.text) }
                 out.push("${a.tool} id=${a.id} at=${a.x},${a.y} to=${a.to_x},${a.to_y} \"${a.text}\" -> $gate${if a.risky { " (flagged risky)" } else { "" }}\n")
             }
             out.push("done=${p.done} ${p.say}")
@@ -666,6 +795,8 @@ priv fn run(args: Vec<str>) -> str needs { Native, std.sys.Stdio, std.sys.Env, s
             words.push(args[i].clone())
         } else if args[i] == "--events" {
             Native.set_events(1)
+        } else if args[i] == "--stay" {
+            Native.set_events(2)
         } else if args[i] == "--yes" {
             yes = true
         } else if args[i] == "--pid" && i + 1 < args.len() {

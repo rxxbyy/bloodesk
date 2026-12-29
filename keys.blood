@@ -9,7 +9,7 @@ pub struct Chord {
 priv struct Named { name: str, code: i32 }
 
 /// macOS virtual key codes. Letters are the US layout's positions.
-const NAMES: [Named; 34] = [
+const NAMES: [Named; 36] = [
     Named { name: "return", code: 36 }, Named { name: "enter", code: 36 }, Named { name: "tab", code: 48 },
     Named { name: "space", code: 49 }, Named { name: "escape", code: 53 }, Named { name: "left", code: 123 },
     Named { name: "right", code: 124 }, Named { name: "down", code: 125 }, Named { name: "up", code: 126 },
@@ -21,7 +21,7 @@ const NAMES: [Named; 34] = [
     Named { name: "y", code: 16 }, Named { name: "t", code: 17 }, Named { name: "o", code: 31 },
     Named { name: "u", code: 32 }, Named { name: "i", code: 34 }, Named { name: "p", code: 35 },
     Named { name: "l", code: 37 }, Named { name: "k", code: 40 }, Named { name: "n", code: 45 },
-    Named { name: "m", code: 46 },
+    Named { name: "m", code: 46 }, Named { name: "delete", code: 51 }, Named { name: "backspace", code: 51 },
 ]
 
 /// Reads "return" or "cmd+shift+z".
